@@ -41,8 +41,8 @@ impl DeepgramProvider {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_url(url: String) -> Self {
+    #[doc(hidden)]
+    pub fn with_url(url: String) -> Self {
         let mut provider = Self::new();
         provider.url_override = Some(url);
         provider

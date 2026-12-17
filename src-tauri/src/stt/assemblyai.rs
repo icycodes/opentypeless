@@ -47,8 +47,8 @@ impl AssemblyAiProvider {
         }
     }
 
-    #[cfg(test)]
-    fn with_url(url: String) -> Self {
+    #[doc(hidden)]
+    pub fn with_url(url: String) -> Self {
         Self {
             url_override: Some(url),
             ..Self::new()
