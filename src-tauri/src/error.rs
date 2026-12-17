@@ -98,6 +98,20 @@ impl AppError {
         }
     }
 
+    pub fn is_stt_retryable(&self) -> bool {
+        match self {
+            AppError::Network(_) | AppError::Timeout(_) => true,
+            AppError::Api { status, .. } => *status == 429 || *status >= 500,
+            AppError::Auth(_)
+            | AppError::Quota(_)
+            | AppError::LlmQuota(_)
+            | AppError::Output(_)
+            | AppError::OutputUnconfirmed(_)
+            | AppError::Config(_)
+            | AppError::CloudSessionInvalid => false,
+        }
+    }
+
     pub fn to_user_error(&self) -> UserError {
         let (code, details) = match self {
             AppError::Network(msg) => ("stt_timeout".to_string(), Some(msg.clone())),
@@ -641,5 +655,47 @@ mod tests {
             body: "rate limited".to_string(),
         };
         assert!(err.to_string().contains("429"));
+    }
+
+    #[test]
+    fn stt_retryable_includes_429_without_changing_is_retryable() {
+        let rate_limited = AppError::Api {
+            status: 429,
+            body: "rate limited".to_string(),
+        };
+        assert!(!rate_limited.is_retryable());
+        assert!(rate_limited.is_stt_retryable());
+
+        assert!(AppError::Network("reset".to_string()).is_stt_retryable());
+        assert!(AppError::Timeout(Duration::from_secs(10)).is_stt_retryable());
+        for status in [500, 502, 503, 504] {
+            let err = AppError::Api {
+                status,
+                body: "server error".to_string(),
+            };
+            assert!(
+                err.is_stt_retryable(),
+                "status {status} should be retryable"
+            );
+        }
+
+        for status in [400, 401, 403, 404, 422] {
+            let err = AppError::Api {
+                status,
+                body: "client error".to_string(),
+            };
+            assert!(
+                !err.is_stt_retryable(),
+                "status {status} should not be retryable"
+            );
+        }
+
+        assert!(!AppError::Auth("bad key".to_string()).is_stt_retryable());
+        assert!(!AppError::Quota("quota".to_string()).is_stt_retryable());
+        assert!(!AppError::LlmQuota("llm quota".to_string()).is_stt_retryable());
+        assert!(!AppError::Output("output".to_string()).is_stt_retryable());
+        assert!(!AppError::OutputUnconfirmed("unconfirmed".to_string()).is_stt_retryable());
+        assert!(!AppError::Config("config".to_string()).is_stt_retryable());
+        assert!(!AppError::CloudSessionInvalid.is_stt_retryable());
     }
 }

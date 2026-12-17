@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use ogg::{PacketWriteEndInfo, PacketWriter};
@@ -112,6 +113,7 @@ enum WorkerCommand {
 pub struct ManagedAudioEncoderWorker {
     sender: Option<mpsc::SyncSender<WorkerCommand>>,
     join: Option<thread::JoinHandle<()>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl ManagedAudioEncoderWorker {
@@ -130,13 +132,15 @@ impl ManagedAudioEncoderWorker {
     ) -> Result<Self, ManagedAudioError> {
         let encoder = OggOpusEncoder::new(stream_serial, config)?;
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         let join = thread::Builder::new()
             .name("managed-opus-encoder".to_string())
             .spawn(move || {
                 if let Some(gate) = start_gate {
                     let _ = gate.recv();
                 }
-                run_encoder_worker(encoder, receiver);
+                run_encoder_worker(encoder, receiver, worker_cancelled);
             })
             .map_err(|error| {
                 ManagedAudioError::new(
@@ -147,16 +151,11 @@ impl ManagedAudioEncoderWorker {
         Ok(Self {
             sender: Some(sender),
             join: Some(join),
+            cancelled,
         })
     }
 
     pub fn try_send_pcm(&self, pcm: &[u8]) -> Result<(), ManagedAudioError> {
-        if !pcm.len().is_multiple_of(2) {
-            return Err(ManagedAudioError::new(
-                "managed_audio_invalid_pcm",
-                "managed PCM input must contain aligned 16-bit samples",
-            ));
-        }
         let sender = self.sender.as_ref().ok_or_else(|| {
             ManagedAudioError::new(
                 "managed_audio_encode_failed",
@@ -214,6 +213,7 @@ impl ManagedAudioEncoderWorker {
     }
 
     pub async fn cancel(mut self) -> Result<(), ManagedAudioError> {
+        self.cancelled.store(true, Ordering::Release);
         self.sender.take();
         let join = self.join.take();
         tokio::task::spawn_blocking(move || join_worker(join))
@@ -227,9 +227,27 @@ impl ManagedAudioEncoderWorker {
     }
 }
 
-fn run_encoder_worker(mut encoder: OggOpusEncoder, receiver: mpsc::Receiver<WorkerCommand>) {
+impl Drop for ManagedAudioEncoderWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.sender.take();
+        self.join.take();
+    }
+}
+
+fn run_encoder_worker(
+    mut encoder: OggOpusEncoder,
+    receiver: mpsc::Receiver<WorkerCommand>,
+    cancelled: Arc<AtomicBool>,
+) {
     let mut terminal_error = None;
-    while let Ok(command) = receiver.recv() {
+    while !cancelled.load(Ordering::Acquire) {
+        let Ok(command) = receiver.recv() else {
+            return;
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         match command {
             WorkerCommand::Pcm(pcm) => {
                 if terminal_error.is_none() {
@@ -265,6 +283,7 @@ struct OggOpusEncoder {
     writer: PacketWriter<'static, Vec<u8>>,
     stream_serial: u32,
     config: ManagedAudioEncodingConfig,
+    pending_byte: Option<u8>,
     pending_samples: Vec<u16>,
     held_packet: Option<(Vec<u8>, u64)>,
     original_samples: u64,
@@ -327,6 +346,7 @@ impl OggOpusEncoder {
             writer,
             stream_serial,
             config,
+            pending_byte: None,
             pending_samples: Vec::with_capacity(MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME * 2),
             held_packet: None,
             original_samples: 0,
@@ -336,37 +356,45 @@ impl OggOpusEncoder {
         })
     }
 
-    fn feed_pcm_bytes(&mut self, pcm: &[u8]) -> Result<(), ManagedAudioError> {
-        if !pcm.len().is_multiple_of(2) {
+    fn push_sample(&mut self, sample: u16) -> Result<(), ManagedAudioError> {
+        if self.pending_samples.is_empty() && u64::from(self.packet_count) >= self.max_audio_frames
+        {
             return Err(ManagedAudioError::new(
-                "managed_audio_invalid_pcm",
-                "managed PCM input must contain aligned 16-bit samples",
+                "managed_audio_too_large",
+                "recording exceeds the supported audio limit",
             ));
         }
-        for bytes in pcm.as_chunks::<2>().0 {
-            if self.pending_samples.is_empty()
-                && u64::from(self.packet_count) >= self.max_audio_frames
-            {
-                return Err(ManagedAudioError::new(
-                    "managed_audio_too_large",
-                    "recording exceeds the supported audio limit",
-                ));
-            }
-            self.pending_samples
-                .push(u16::from_le_bytes([bytes[0], bytes[1]]));
-            self.original_samples = self.original_samples.checked_add(1).ok_or_else(|| {
-                ManagedAudioError::new(
-                    "managed_audio_invalid_pcm",
-                    "managed PCM sample count overflowed",
-                )
-            })?;
+        self.pending_samples.push(sample);
+        self.original_samples = self.original_samples.checked_add(1).ok_or_else(|| {
+            ManagedAudioError::new(
+                "managed_audio_invalid_pcm",
+                "managed PCM sample count overflowed",
+            )
+        })?;
 
-            if self.pending_samples.len() == MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME {
-                let mut frame = [0u16; MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME];
-                frame.copy_from_slice(&self.pending_samples);
-                self.pending_samples.clear();
-                self.encode_frame(&frame)?;
-            }
+        if self.pending_samples.len() == MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME {
+            let mut frame = [0u16; MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME];
+            frame.copy_from_slice(&self.pending_samples);
+            self.pending_samples.clear();
+            self.encode_frame(&frame)?;
+        }
+        Ok(())
+    }
+
+    fn feed_pcm_bytes(&mut self, mut pcm: &[u8]) -> Result<(), ManagedAudioError> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        if let Some(lo) = self.pending_byte.take() {
+            self.push_sample(u16::from_le_bytes([lo, pcm[0]]))?;
+            pcm = &pcm[1..];
+        }
+        let (chunks, remainder) = pcm.as_chunks::<2>();
+        for bytes in chunks {
+            self.push_sample(u16::from_le_bytes(*bytes))?;
+        }
+        if let Some(&trailing) = remainder.first() {
+            self.pending_byte = Some(trailing);
         }
         Ok(())
     }
@@ -413,6 +441,9 @@ impl OggOpusEncoder {
     }
 
     fn finish(mut self) -> Result<EncodedManagedAudio, ManagedAudioError> {
+        // Discard any incomplete trailing single PCM byte so `original_samples`
+        // and `final_granule` always reflect complete 16-bit samples.
+        let _ = self.pending_byte.take();
         if self.original_samples == 0 {
             return Err(ManagedAudioError::new(
                 "managed_audio_invalid_pcm",
@@ -689,5 +720,84 @@ mod tests {
             .unwrap();
 
         worker.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_encodes_odd_length_pcm_chunks_identically_to_aligned_input() {
+        let total_samples = MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME * 2 + 17;
+        let full_pcm: Vec<u8> = (0..total_samples)
+            .flat_map(|i| ((i as i16).wrapping_mul(137)).to_le_bytes())
+            .collect();
+        let config = ManagedAudioEncodingConfig::default();
+        let baseline = encode_pcm_to_ogg_opus(&full_pcm, 21, config).unwrap();
+
+        let worker = ManagedAudioEncoderWorker::start(21, config).unwrap();
+        let mut offset = 0;
+        let split_sizes = [1usize, 3, 5, 7, 13, 63, 129, 255];
+        let mut split_idx = 0;
+        while offset < full_pcm.len() {
+            let step = split_sizes[split_idx % split_sizes.len()];
+            let end = (offset + step).min(full_pcm.len());
+            worker.try_send_pcm(&full_pcm[offset..end]).unwrap();
+            offset = end;
+            split_idx += 1;
+        }
+
+        let encoded = worker.finish().await.unwrap();
+        assert_eq!(encoded, baseline);
+    }
+
+    #[tokio::test]
+    async fn worker_handles_trailing_odd_byte_cleanly_on_finish() {
+        let samples = MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME + 5;
+        let mut odd_pcm: Vec<u8> = (0..samples)
+            .flat_map(|i| ((i as i16).wrapping_mul(53)).to_le_bytes())
+            .collect();
+        let aligned_baseline =
+            encode_pcm_to_ogg_opus(&odd_pcm, 22, ManagedAudioEncodingConfig::default()).unwrap();
+        odd_pcm.push(0xAB);
+
+        let worker =
+            ManagedAudioEncoderWorker::start(22, ManagedAudioEncodingConfig::default()).unwrap();
+        worker.try_send_pcm(&odd_pcm[..333]).unwrap();
+        worker.try_send_pcm(&odd_pcm[333..]).unwrap();
+
+        let encoded = worker.finish().await.unwrap();
+        assert_eq!(encoded.original_samples, samples as u64);
+        assert_eq!(
+            encoded.final_granule,
+            u64::from(encoded.pre_skip) + samples as u64 * 3
+        );
+        assert_eq!(encoded, aligned_baseline);
+    }
+
+    #[tokio::test]
+    async fn dropping_worker_signals_shutdown_without_blocking_or_panicking() {
+        let (release_sender, release_receiver) = mpsc::channel();
+        let mut worker = ManagedAudioEncoderWorker::start_inner(
+            23,
+            ManagedAudioEncodingConfig::default(),
+            4,
+            Some(release_receiver),
+        )
+        .unwrap();
+        let cancelled = Arc::clone(&worker.cancelled);
+        let join = worker.join.take().unwrap();
+        worker
+            .try_send_pcm(&silent_pcm(MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME))
+            .unwrap();
+        worker
+            .try_send_pcm(&silent_pcm(MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME))
+            .unwrap();
+
+        // Dropping the worker while gated must return immediately without blocking.
+        drop(worker);
+        assert!(cancelled.load(Ordering::Acquire));
+
+        // Once unblocked, the worker exits cleanly without processing queued work.
+        release_sender.send(()).unwrap();
+        tokio::task::spawn_blocking(move || join.join().unwrap())
+            .await
+            .unwrap();
     }
 }

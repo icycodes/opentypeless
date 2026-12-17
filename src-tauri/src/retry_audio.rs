@@ -23,10 +23,17 @@ where
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum RetryProviderKind {
+    WhisperCompat(WhisperCompatConfig),
+    Cloud { api_base_url: String },
+}
+
 pub struct RetryAudio {
     pub provider: WhisperCompatConfig,
     pub config: SttConfig,
     pub pcm: Vec<u8>,
+    kind: RetryProviderKind,
     captured_at: Instant,
 }
 
@@ -36,12 +43,39 @@ impl RetryAudio {
             return None;
         }
         config.api_key.clear();
+        let kind = RetryProviderKind::WhisperCompat(provider.clone());
         Some(Self {
             provider,
             config,
             pcm,
+            kind,
             captured_at: Instant::now(),
         })
+    }
+
+    pub fn for_cloud(api_base_url: String, mut config: SttConfig, pcm: Vec<u8>) -> Option<Self> {
+        if pcm.is_empty() || pcm.len() > MAX_RETRY_AUDIO_BYTES {
+            return None;
+        }
+        config.api_key.clear();
+        let provider = WhisperCompatConfig {
+            provider_name: "cloud".to_string(),
+            endpoint: api_base_url.clone(),
+            model: String::new(),
+            extra_fields: Vec::new(),
+            api_key_required: false,
+        };
+        Some(Self {
+            provider,
+            config,
+            pcm,
+            kind: RetryProviderKind::Cloud { api_base_url },
+            captured_at: Instant::now(),
+        })
+    }
+
+    pub fn kind(&self) -> &RetryProviderKind {
+        &self.kind
     }
 
     pub fn is_expired(&self) -> bool {
@@ -142,5 +176,64 @@ mod tests {
         let mut retry = RetryAudio::new(provider(), SttConfig::default(), vec![0, 0]).unwrap();
         retry.captured_at = Instant::now() - RETENTION;
         assert!(retry.is_expired());
+    }
+
+    #[test]
+    fn whisper_compat_retry_audio_exposes_kind_and_strips_credentials() {
+        let config = SttConfig {
+            api_key: "sk-whisper-secret".to_string(),
+            ..SttConfig::default()
+        };
+        let retry = RetryAudio::new(provider(), config, vec![1, 2, 3, 4]).unwrap();
+        assert!(retry.config.api_key.is_empty());
+        assert_eq!(retry.pcm, [1, 2, 3, 4]);
+        match retry.kind() {
+            RetryProviderKind::WhisperCompat(cfg) => {
+                assert_eq!(cfg.provider_name, "custom-whisper");
+                assert_eq!(
+                    cfg.endpoint,
+                    "http://localhost:8000/v1/audio/transcriptions"
+                );
+            }
+            RetryProviderKind::Cloud { .. } => panic!("expected WhisperCompat kind"),
+        }
+    }
+
+    #[test]
+    fn cloud_retry_audio_strips_credentials_and_validates_audio_bounds() {
+        let config = SttConfig {
+            api_key: "cloud-session-secret".to_string(),
+            language: Some("en".to_string()),
+            ..SttConfig::default()
+        };
+        let retry = RetryAudio::for_cloud(
+            "https://api.example.com".to_string(),
+            config,
+            vec![5, 6, 7, 8],
+        )
+        .unwrap();
+        assert!(retry.config.api_key.is_empty());
+        assert_eq!(retry.config.language.as_deref(), Some("en"));
+        assert_eq!(retry.pcm, [5, 6, 7, 8]);
+        assert!(!retry.is_expired());
+        match retry.kind() {
+            RetryProviderKind::Cloud { api_base_url } => {
+                assert_eq!(api_base_url, "https://api.example.com");
+            }
+            RetryProviderKind::WhisperCompat(_) => panic!("expected Cloud kind"),
+        }
+
+        assert!(RetryAudio::for_cloud(
+            "https://api.example.com".to_string(),
+            SttConfig::default(),
+            vec![]
+        )
+        .is_none());
+        assert!(RetryAudio::for_cloud(
+            "https://api.example.com".to_string(),
+            SttConfig::default(),
+            vec![0; MAX_RETRY_AUDIO_BYTES + 1],
+        )
+        .is_none());
     }
 }
