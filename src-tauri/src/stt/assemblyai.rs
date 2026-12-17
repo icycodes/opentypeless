@@ -755,7 +755,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn timeout_before_termination_is_incomplete_shutdown() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -915,6 +915,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(started.elapsed() >= Duration::from_secs(1));
 
+        tokio::time::resume();
         assert_eq!(provider.disconnect().await.unwrap(), None);
         server.await.unwrap();
     }
