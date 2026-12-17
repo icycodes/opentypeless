@@ -2100,6 +2100,8 @@ async fn start_reserved_ask_with_options(
         let transcript_cleanup = transcript_cleanup(error.clone(), done.clone());
         tauri::async_runtime::spawn(async move {
             let cleanup = transcript_cleanup;
+            let mut transcript_stream_ended = false;
+            let mut empty_recv_guard = crate::pipeline::EmptyTranscriptRecvGuard::default();
             tokio::select! {
               _ = cancellation.cancelled() => {},
               _ = async {
@@ -2120,6 +2122,12 @@ async fn start_reserved_ask_with_options(
                         match chunk {
                             Some(data) => {
                                 if let Err(e) = provider.send_audio(&data).await {
+                                    tracing::error!(
+                                        provider = %provider.name(),
+                                        error_kind = crate::pipeline::stt_error_kind(&e),
+                                        error_code = %e.to_user_error().code,
+                                        "Ask STT send audio failed"
+                                    );
                                     emit_owned_cloud_session_invalid(&app, &e, &cloud_session.session_epoch);
                                     let message = e.to_string();
                                     *error.lock().unwrap_or_else(|err| err.into_inner()) = Some(message.clone());
@@ -2140,6 +2148,12 @@ async fn start_reserved_ask_with_options(
                                     }
                                     Ok(None) => {}
                                     Err(e) => {
+                                        tracing::error!(
+                                            provider = %provider.name(),
+                                            error_kind = crate::pipeline::stt_error_kind(&e),
+                                            error_code = %e.to_user_error().code,
+                                            "Ask STT disconnect failed"
+                                        );
                                         emit_owned_cloud_session_invalid(&app, &e, &cloud_session.session_epoch);
                                         let message = e.to_string();
                                         *error.lock().unwrap_or_else(|err| err.into_inner()) = Some(message.clone());
@@ -2155,16 +2169,25 @@ async fn start_reserved_ask_with_options(
                             }
                         }
                     }
-                    event = provider.recv_transcript() => {
+                    event = provider.recv_transcript(), if !transcript_stream_ended => {
                         match event {
                             Ok(Some(TranscriptEvent::Partial { text })) => {
+                                empty_recv_guard.reset();
                                 let _ = app.emit("ask:partial", text);
                             }
                             Ok(Some(TranscriptEvent::Final { text, .. })) => {
+                                empty_recv_guard.reset();
                                 let current = append_final_transcript(&transcript, &text);
                                 let _ = app.emit("ask:final", current);
                             }
                             Ok(Some(TranscriptEvent::Error { message })) => {
+                                let err = crate::error::AppError::Config(message.clone());
+                                tracing::error!(
+                                    provider = %provider.name(),
+                                    error_kind = crate::pipeline::stt_error_kind(&err),
+                                    error_code = %err.to_user_error().code,
+                                    "Ask STT provider reported an error"
+                                );
                                 *error.lock().unwrap_or_else(|err| err.into_inner()) = Some(message.clone());
                                 surface_async_recording_error(
                                     &app,
@@ -2174,7 +2197,29 @@ async fn start_reserved_ask_with_options(
                                 );
                                 break;
                             }
+                            Ok(Some(
+                                TranscriptEvent::SpeechStarted | TranscriptEvent::SpeechEnded,
+                            )) => {
+                                empty_recv_guard.reset();
+                            }
+                            Ok(None) => {
+                                if empty_recv_guard.record_empty() {
+                                    tracing::warn!(
+                                        provider = %provider.name(),
+                                        "Ask STT transcript stream ended"
+                                    );
+                                    transcript_stream_ended = true;
+                                } else {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
                             Err(e) => {
+                                tracing::error!(
+                                    provider = %provider.name(),
+                                    error_kind = crate::pipeline::stt_error_kind(&e),
+                                    error_code = %e.to_user_error().code,
+                                    "Ask STT receive failed"
+                                );
                                 emit_owned_cloud_session_invalid(&app, &e, &cloud_session.session_epoch);
                                 let message = e.to_string();
                                 *error.lock().unwrap_or_else(|err| err.into_inner()) = Some(message.clone());
@@ -2186,7 +2231,6 @@ async fn start_reserved_ask_with_options(
                                 );
                                 break;
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -5764,5 +5808,22 @@ mod tests {
 
         state.set_processing(false);
         assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn ask_stt_loop_guards_closed_transcript_stream_against_busy_spin() {
+        let source = include_str!("ask.rs");
+        let loop_body = source
+            .split("let mut transcript_stream_ended = false;")
+            .nth(1)
+            .expect("ask STT loop should track transcript_stream_ended")
+            .split("cleanup.complete();")
+            .next()
+            .unwrap();
+        assert!(loop_body
+            .contains("event = provider.recv_transcript(), if !transcript_stream_ended =>"));
+        assert!(loop_body.contains("empty_recv_guard.record_empty()"));
+        assert!(loop_body.contains("transcript_stream_ended = true;"));
+        assert!(!loop_body.contains("_ => {}"));
     }
 }

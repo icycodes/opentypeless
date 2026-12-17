@@ -438,6 +438,8 @@ async fn collect_transcript(
 ) -> Result<String, crate::error::AppError> {
     let mut total = 0usize;
     let mut raw = String::new();
+    let mut transcript_stream_ended = false;
+    let mut empty_recv_guard = crate::pipeline::EmptyTranscriptRecvGuard::default();
     loop {
         tokio::select! {
             chunk = audio.recv() => {
@@ -449,22 +451,39 @@ async fn collect_transcript(
                 }
                 provider.send_audio(&chunk).await?;
             }
-            event = provider.recv_transcript() => {
+            event = provider.recv_transcript(), if !transcript_stream_ended => {
                 match event? {
                     Some(crate::stt::TranscriptEvent::Partial { text }) => {
+                        empty_recv_guard.reset();
                         let mut preview = raw.clone();
                         append_text(&mut preview, &text)?;
                         publish(&preview);
                     }
                     Some(crate::stt::TranscriptEvent::Final { text, .. }) => {
+                        empty_recv_guard.reset();
                         append_text(&mut raw, &text)?;
                         publish(&raw);
                     }
                     Some(crate::stt::TranscriptEvent::Error { message }) => {
                         return Err(crate::error::AppError::Config(message));
                     }
-                    None => tokio::time::sleep(Duration::from_millis(10)).await,
-                    _ => {}
+                    Some(
+                        crate::stt::TranscriptEvent::SpeechStarted
+                        | crate::stt::TranscriptEvent::SpeechEnded,
+                    ) => {
+                        empty_recv_guard.reset();
+                    }
+                    None => {
+                        if empty_recv_guard.record_empty() {
+                            tracing::warn!(
+                                provider = %provider.name(),
+                                "Practice STT transcript stream ended"
+                            );
+                            transcript_stream_ended = true;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                    }
                 }
             }
         }
@@ -2390,6 +2409,61 @@ mod tests {
         assert_eq!(
             request.context.family,
             crate::app_detector::types::ContextFamily::General
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_transcript_stops_polling_closed_stream_without_spinning() {
+        struct EndedStreamStt {
+            recv_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl SttProvider for EndedStreamStt {
+            async fn connect(&mut self, _: &SttConfig) -> Result<(), crate::error::AppError> {
+                Ok(())
+            }
+            async fn send_audio(&mut self, _: &[u8]) -> Result<(), crate::error::AppError> {
+                Ok(())
+            }
+            async fn recv_transcript(
+                &mut self,
+            ) -> Result<Option<TranscriptEvent>, crate::error::AppError> {
+                self.recv_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            async fn disconnect(&mut self) -> Result<Option<String>, crate::error::AppError> {
+                Ok(Some("final from disconnect".to_string()))
+            }
+            fn name(&self) -> &str {
+                "SyntheticEndedStream"
+            }
+        }
+
+        let recv_calls = Arc::new(AtomicUsize::new(0));
+        let mut provider = EndedStreamStt {
+            recv_calls: recv_calls.clone(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let producer = tokio::spawn(async move {
+            tx.send(vec![1u8; 32]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(tx);
+        });
+
+        let text = tokio::time::timeout(
+            Duration::from_secs(2),
+            collect_transcript(&mut provider, &mut rx, || Ok(()), |_| {}),
+        )
+        .await
+        .expect("collect_transcript should not hang")
+        .expect("collect_transcript should finish cleanly");
+        producer.await.unwrap();
+
+        assert_eq!(text, "final from disconnect");
+        assert_eq!(
+            recv_calls.load(Ordering::SeqCst),
+            crate::pipeline::MAX_CONSECUTIVE_EMPTY_TRANSCRIPT_RECVS as usize
         );
     }
 }

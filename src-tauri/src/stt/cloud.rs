@@ -18,6 +18,7 @@ use super::{SttConfig, SttProvider, TranscriptEvent};
 pub struct CloudSttProvider {
     stt_config: Option<SttConfig>,
     audio_buffer: Vec<u8>,
+    retry_audio: Option<crate::retry_audio::RetryAudio>,
     managed_audio_worker: Option<ManagedAudioEncoderWorker>,
     managed_audio_failed: bool,
     client: reqwest::Client,
@@ -244,6 +245,7 @@ impl CloudSttProvider {
         Self {
             stt_config: None,
             audio_buffer: Vec::new(),
+            retry_audio: None,
             managed_audio_worker: None,
             managed_audio_failed: false,
             client: crate::build_shared_http_client(),
@@ -255,6 +257,7 @@ impl CloudSttProvider {
         Self {
             stt_config: None,
             audio_buffer: Vec::new(),
+            retry_audio: None,
             managed_audio_worker: None,
             managed_audio_failed: false,
             client,
@@ -358,6 +361,7 @@ impl SttProvider for CloudSttProvider {
     async fn connect(&mut self, config: &SttConfig) -> Result<(), AppError> {
         self.stt_config = None;
         self.audio_buffer.clear();
+        self.retry_audio = None;
         self.managed_audio_worker.take();
         self.managed_audio_failed = false;
         if config.api_key.trim().is_empty() {
@@ -438,11 +442,17 @@ impl SttProvider for CloudSttProvider {
         if self.audio_buffer.is_empty() {
             self.managed_audio_worker.take();
             self.managed_audio_failed = false;
+            self.retry_audio = None;
             tracing::info!("Cloud STT: no audio buffered, skipping");
             return Ok(None);
         }
 
         let pcm = std::mem::take(&mut self.audio_buffer);
+        self.retry_audio = crate::retry_audio::RetryAudio::for_cloud(
+            self.api_base_url.clone(),
+            config.clone(),
+            pcm.clone(),
+        );
         let audio_len_secs = pcm.len() as f64 / (config.sample_rate as f64 * 2.0);
         let payload = self.build_payload(pcm, &config).await?;
         let payload_bytes = payload.bytes.len();
@@ -629,9 +639,25 @@ impl SttProvider for CloudSttProvider {
                 }
             }
         };
-        tokio::time::timeout(request_timeout, request)
+        let result = tokio::time::timeout(request_timeout, request)
             .await
-            .unwrap_or(Err(AppError::Timeout(request_timeout)))
+            .unwrap_or(Err(AppError::Timeout(request_timeout)));
+        if result.is_ok() {
+            self.retry_audio = None;
+        }
+        result
+    }
+
+    fn take_retry_audio(&mut self) -> Option<crate::retry_audio::RetryAudio> {
+        if let Some(audio) = self.retry_audio.take() {
+            return Some(audio);
+        }
+        let config = self.stt_config.clone()?;
+        crate::retry_audio::RetryAudio::for_cloud(
+            self.api_base_url.clone(),
+            config,
+            std::mem::take(&mut self.audio_buffer),
+        )
     }
 
     fn name(&self) -> &str {
@@ -1755,5 +1781,123 @@ mod tests {
                 .any(|w| w == expected_opus.bytes.as_slice()),
             "fallback Opus upload lost samples compared to full PCM encoding"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_cloud_upload_retains_credential_stripped_retry_audio_until_taken() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_test_upload(&mut socket).await;
+            let body = r#"{"error":{"code":"AUTH_SESSION_INVALID"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let base_url = format!("http://{address}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut provider = CloudSttProvider::with_client(base_url.clone(), client);
+        let secret = "synthetic-cloud-secret-token";
+        let pcm = vec![9u8; 64];
+        provider
+            .connect(&SttConfig {
+                api_key: secret.into(),
+                language: Some("en".into()),
+                managed_audio: None,
+                ..stt_config()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&pcm).await.unwrap();
+
+        let err = provider.disconnect().await.unwrap_err();
+        assert!(matches!(err, AppError::CloudSessionInvalid));
+        server.await.unwrap();
+
+        let retry = provider
+            .take_retry_audio()
+            .expect("failed cloud upload should retain retry audio");
+        assert_eq!(retry.pcm, pcm);
+        assert!(retry.config.api_key.is_empty());
+        assert_eq!(retry.config.language.as_deref(), Some("en"));
+        assert!(matches!(
+            retry.kind(),
+            crate::retry_audio::RetryProviderKind::Cloud { api_base_url }
+                if api_base_url == &base_url
+        ));
+        assert!(provider.take_retry_audio().is_none());
+    }
+
+    #[tokio::test]
+    async fn successful_cloud_upload_clears_retry_audio() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_test_upload(&mut socket).await;
+            let body = r#"{"text":"hello cloud"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut provider = CloudSttProvider::with_client(format!("http://{address}"), client);
+        provider
+            .connect(&SttConfig {
+                api_key: "synthetic-cloud-ok-token".into(),
+                managed_audio: None,
+                ..stt_config()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[3u8; 64]).await.unwrap();
+
+        let text = provider.disconnect().await.unwrap();
+        assert_eq!(text.as_deref(), Some("hello cloud"));
+        server.await.unwrap();
+        assert!(provider.take_retry_audio().is_none());
+    }
+
+    #[tokio::test]
+    async fn mid_stream_take_retry_audio_drains_buffer_and_prevents_disconnect_upload() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base_url = "http://127.0.0.1:9".to_string();
+        let mut provider = CloudSttProvider::with_client(base_url.clone(), client);
+        let pcm = vec![7u8; 48];
+        provider
+            .connect(&SttConfig {
+                api_key: "synthetic-midstream-secret".into(),
+                managed_audio: None,
+                ..stt_config()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&pcm).await.unwrap();
+
+        let retry = provider
+            .take_retry_audio()
+            .expect("mid-stream take_retry_audio should return buffered PCM");
+        assert_eq!(retry.pcm, pcm);
+        assert!(retry.config.api_key.is_empty());
+        assert!(matches!(
+            retry.kind(),
+            crate::retry_audio::RetryProviderKind::Cloud { api_base_url }
+                if api_base_url == &base_url
+        ));
+        assert!(provider.take_retry_audio().is_none());
+        // Buffer is now empty, so disconnect cleans up without attempting any HTTP upload.
+        assert_eq!(provider.disconnect().await.unwrap(), None);
+        assert!(provider.stt_config.is_none());
     }
 }

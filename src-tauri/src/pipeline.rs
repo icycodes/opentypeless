@@ -750,6 +750,137 @@ fn take_matching_stt_error(
     None
 }
 
+pub(crate) const MAX_CONSECUTIVE_EMPTY_TRANSCRIPT_RECVS: u32 = 8;
+const EMPTY_TRANSCRIPT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
+const STT_CLEANUP_DISCONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+pub(crate) struct EmptyTranscriptRecvGuard {
+    consecutive: u32,
+    last_empty_at: Option<tokio::time::Instant>,
+}
+
+impl EmptyTranscriptRecvGuard {
+    pub(crate) fn reset(&mut self) {
+        self.consecutive = 0;
+        self.last_empty_at = None;
+    }
+
+    /// Returns `true` when immediate consecutive `Ok(None)` responses indicate
+    /// that the transcript stream has ended and must no longer be polled.
+    pub(crate) fn record_empty(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        let within_burst = self.last_empty_at.is_some_and(|last| {
+            now.saturating_duration_since(last) < EMPTY_TRANSCRIPT_BURST_WINDOW
+        });
+        if within_burst {
+            self.consecutive = self.consecutive.saturating_add(1);
+        } else {
+            self.consecutive = 1;
+        }
+        self.last_empty_at = Some(now);
+        self.consecutive >= MAX_CONSECUTIVE_EMPTY_TRANSCRIPT_RECVS
+    }
+}
+
+pub(crate) fn stt_error_kind(error: &crate::error::AppError) -> &'static str {
+    match error {
+        crate::error::AppError::Network(_) => "network",
+        crate::error::AppError::Timeout(_) => "timeout",
+        crate::error::AppError::Api { .. } => "api",
+        crate::error::AppError::Auth(_) => "auth",
+        crate::error::AppError::Quota(_) => "quota",
+        crate::error::AppError::LlmQuota(_) => "llm_quota",
+        crate::error::AppError::Output(_) => "output",
+        crate::error::AppError::OutputUnconfirmed(_) => "output_unconfirmed",
+        crate::error::AppError::Config(_) => "config",
+        crate::error::AppError::CloudSessionInvalid => "cloud_session_invalid",
+    }
+}
+
+async fn cleanup_stt_provider_best_effort(
+    provider: &mut dyn stt::SttProvider,
+    timeout: std::time::Duration,
+) {
+    let provider_name = provider.name().to_string();
+    match tokio::time::timeout(timeout, provider.disconnect()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                provider = %provider_name,
+                error_kind = stt_error_kind(&error),
+                error_code = %error.to_user_error().code,
+                "STT cleanup disconnect returned an error"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                provider = %provider_name,
+                timeout_ms = timeout.as_millis() as u64,
+                "STT cleanup disconnect timed out"
+            );
+        }
+    }
+}
+
+fn store_retry_audio_with_expiry(
+    retry_audio_ref: &Arc<Mutex<Option<crate::retry_audio::RetryAudio>>>,
+    app_handle: &tauri::AppHandle,
+    audio: crate::retry_audio::RetryAudio,
+) {
+    *retry_audio_ref
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(audio);
+    let _ = app_handle.emit("pipeline:retry_available", true);
+    let retry_cache = retry_audio_ref.clone();
+    let retry_app = app_handle.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        let mut cached = retry_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cached.as_ref().is_some_and(|audio| audio.is_expired()) {
+            *cached = None;
+            let _ = retry_app.emit("pipeline:retry_available", false);
+        }
+    });
+}
+
+fn build_retry_provider(
+    kind: &crate::retry_audio::RetryProviderKind,
+    client: reqwest::Client,
+) -> Box<dyn crate::stt::SttProvider> {
+    match kind {
+        crate::retry_audio::RetryProviderKind::WhisperCompat(whisper_config) => Box::new(
+            crate::stt::whisper_compat::WhisperCompatProvider::with_client(
+                whisper_config.clone(),
+                client,
+            ),
+        ),
+        crate::retry_audio::RetryProviderKind::Cloud { api_base_url } => Box::new(
+            crate::stt::cloud::CloudSttProvider::with_client(api_base_url.clone(), client),
+        ),
+    }
+}
+
+async fn replay_retry_audio(
+    retained: &mut crate::retry_audio::RetryAudio,
+    secret: String,
+    client: reqwest::Client,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> Option<std::result::Result<Option<String>, crate::error::AppError>> {
+    retained.config.api_key = secret;
+    let mut provider = build_retry_provider(retained.kind(), client);
+    let result = crate::retry_audio::cancellable_retry(cancel, async {
+        provider.connect(&retained.config).await?;
+        provider.send_audio(&retained.pcm).await?;
+        provider.disconnect().await
+    })
+    .await;
+    retained.config.api_key.clear();
+    result
+}
+
 fn latch_stt_task_error_if_active(
     abort_flag: &AtomicBool,
     active_session_id: &AtomicU64,
@@ -1548,7 +1679,6 @@ impl PipelineHandle {
     }
 
     pub async fn retry_transcription(&self) -> Result<String> {
-        use crate::stt::SttProvider;
         let _guard = self.try_voice_start_guard().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
             self.current_state() == PipelineState::Idle,
@@ -1578,29 +1708,36 @@ impl PipelineHandle {
             self.clear_retry_audio();
             anyhow::bail!("Failed audio has expired");
         }
-        let mut credential_config = config.clone();
-        if config.stt_provider != retained.provider.provider_name {
-            credential_config.stt_api_key.clear();
-            credential_config.stt_custom_api_key.clear();
-        }
-        credential_config.stt_provider = retained.provider.provider_name.clone();
-        retained.config.api_key =
-            match resolve_stt_config_secret(&credential_config, &SystemCredentialVault) {
-                Ok(secret) => secret,
-                Err(error) => {
-                    *self
-                        .retry_audio
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()) = Some(retained);
-                    return Err(error);
+        let (secret, cloud_session_epoch) = match retained.kind() {
+            crate::retry_audio::RetryProviderKind::WhisperCompat(whisper_config) => {
+                let mut credential_config = config.clone();
+                if config.stt_provider != whisper_config.provider_name {
+                    credential_config.stt_api_key.clear();
+                    credential_config.stt_custom_api_key.clear();
                 }
-            };
-        let mut provider = crate::stt::whisper_compat::WhisperCompatProvider::with_client(
-            retained.provider.clone(),
-            self.shared_client.clone(),
-        );
+                credential_config.stt_provider = whisper_config.provider_name.clone();
+                let secret =
+                    match resolve_stt_config_secret(&credential_config, &SystemCredentialVault) {
+                        Ok(secret) => secret,
+                        Err(error) => {
+                            *self
+                                .retry_audio
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) = Some(retained);
+                            return Err(error);
+                        }
+                    };
+                (secret, None)
+            }
+            crate::retry_audio::RetryProviderKind::Cloud { .. } => {
+                let cloud_session = self.app_handle.state::<SessionTokenStore>().snapshot();
+                (
+                    cloud_session.token.unwrap_or_default(),
+                    Some(cloud_session.session_epoch),
+                )
+            }
+        };
         let Some(operation) = self.begin_operation(PipelineState::Transcribing) else {
-            retained.config.api_key.clear();
             *self
                 .retry_audio
                 .lock()
@@ -1609,13 +1746,13 @@ impl PipelineHandle {
         };
         let _idle_on_drop = self.idle_when_dropped(&operation);
         let _ = self.app_handle.emit("pipeline:retry_available", false);
-        let result = crate::retry_audio::cancellable_retry(operation.cancel_receiver(), async {
-            provider.connect(&retained.config).await?;
-            provider.send_audio(&retained.pcm).await?;
-            provider.disconnect().await
-        })
+        let result = replay_retry_audio(
+            &mut retained,
+            secret,
+            self.shared_client.clone(),
+            operation.cancel_receiver(),
+        )
         .await;
-        retained.config.api_key.clear();
         let Some(result) = result.filter(|_| !operation.is_cancelled()) else {
             self.clear_retry_audio();
             anyhow::bail!("Retry cancelled");
@@ -1643,6 +1780,15 @@ impl PipelineHandle {
                 Err(anyhow::anyhow!("No speech detected"))
             }
             Err(error) => {
+                if let Some(epoch) = cloud_session_epoch.as_deref() {
+                    crate::error::emit_owned_cloud_session_invalid(&self.app_handle, &error, epoch);
+                }
+                tracing::error!(
+                    provider = %retained.provider.provider_name,
+                    error_kind = stt_error_kind(&error),
+                    error_code = %error.to_user_error().code,
+                    "STT retry transcription failed"
+                );
                 *self
                     .retry_audio
                     .lock()
@@ -2786,6 +2932,9 @@ impl PipelineHandle {
         let operation_for_retry = operation.clone();
 
         tokio::spawn(async move {
+            let mut disconnected = false;
+            let mut transcript_stream_ended = false;
+            let mut empty_recv_guard = EmptyTranscriptRecvGuard::default();
             // Forward audio to STT and receive transcripts
             loop {
                 if !should_finalize_stt_task(
@@ -2793,12 +2942,14 @@ impl PipelineHandle {
                     active_session_id_ref.as_ref(),
                     stt_control.id,
                 ) {
+                    let _ = provider.take_retry_audio();
                     break;
                 }
 
                 tokio::select! {
                     _ = stt_control.abort.notified() => {
                         tracing::info!("STT task received abort signal");
+                        let _ = provider.take_retry_audio();
                         break;
                     }
                     chunk = audio_rx.recv() => {
@@ -2821,22 +2972,42 @@ impl PipelineHandle {
                         match chunk {
                             Some(data) => {
                                 if let Err(error) = provider.send_audio(&data).await {
-                                    tracing::error!("STT send audio failed");
-                                    if let Some(epoch) = stt_session_epoch.as_deref() {
-                                        crate::error::emit_owned_cloud_session_invalid(
-                                            &app_handle,
-                                            &error,
-                                            epoch,
-                                        );
-                                    }
-                                    if let Some(user_error) = latch_stt_task_error_if_active(
+                                    tracing::error!(
+                                        provider = %provider.name(),
+                                        error_kind = stt_error_kind(&error),
+                                        error_code = %error.to_user_error().code,
+                                        "STT send audio failed"
+                                    );
+                                    if should_finalize_stt_task(
                                         abort_flag_ref.as_ref(),
                                         active_session_id_ref.as_ref(),
-                                        stt_error_ref.as_ref(),
                                         stt_control.id,
-                                        &error,
                                     ) {
-                                        let _ = app_handle.emit("pipeline:error", user_error);
+                                        if let Some(audio) = provider.take_retry_audio() {
+                                            store_retry_audio_with_expiry(
+                                                &retry_audio_ref,
+                                                &app_handle,
+                                                audio,
+                                            );
+                                        }
+                                        if let Some(epoch) = stt_session_epoch.as_deref() {
+                                            crate::error::emit_owned_cloud_session_invalid(
+                                                &app_handle,
+                                                &error,
+                                                epoch,
+                                            );
+                                        }
+                                        if let Some(user_error) = latch_stt_task_error_if_active(
+                                            abort_flag_ref.as_ref(),
+                                            active_session_id_ref.as_ref(),
+                                            stt_error_ref.as_ref(),
+                                            stt_control.id,
+                                            &error,
+                                        ) {
+                                            let _ = app_handle.emit("pipeline:error", user_error);
+                                        }
+                                    } else {
+                                        let _ = provider.take_retry_audio();
                                     }
                                     break;
                                 }
@@ -2848,6 +3019,7 @@ impl PipelineHandle {
                                     active_session_id_ref.as_ref(),
                                     stt_control.id,
                                 ) {
+                                    let _ = provider.take_retry_audio();
                                     break;
                                 }
 
@@ -2855,6 +3027,7 @@ impl PipelineHandle {
                                     _ = stt_control.abort.notified() => None,
                                     result = provider.disconnect() => Some(result),
                                 };
+                                disconnected = true;
 
                                 match disconnect_result {
                                     Some(Ok(Some(text))) => {
@@ -2872,40 +3045,23 @@ impl PipelineHandle {
                                     }
                                     Some(Ok(None)) => {}
                                     Some(Err(e)) => {
-                                        tracing::error!("STT disconnect failed");
+                                        tracing::error!(
+                                            provider = %provider.name(),
+                                            error_kind = stt_error_kind(&e),
+                                            error_code = %e.to_user_error().code,
+                                            "STT disconnect failed"
+                                        );
                                         if should_finalize_stt_task(
                                             abort_flag_ref.as_ref(),
                                             active_session_id_ref.as_ref(),
                                             stt_control.id,
                                         ) {
                                             if let Some(audio) = provider.take_retry_audio() {
-                                                *retry_audio_ref
-                                                    .lock()
-                                                    .unwrap_or_else(|error| error.into_inner()) =
-                                                    Some(audio);
-                                                let _ = app_handle
-                                                    .emit("pipeline:retry_available", true);
-                                                let retry_cache = retry_audio_ref.clone();
-                                                let retry_app = app_handle.clone();
-                                                tokio::spawn(async move {
-                                                    tokio::time::sleep(
-                                                        std::time::Duration::from_secs(600),
-                                                    )
-                                                    .await;
-                                                    let mut cached = retry_cache
-                                                        .lock()
-                                                        .unwrap_or_else(|error| error.into_inner());
-                                                    if cached
-                                                        .as_ref()
-                                                        .is_some_and(|audio| audio.is_expired())
-                                                    {
-                                                        *cached = None;
-                                                        let _ = retry_app.emit(
-                                                            "pipeline:retry_available",
-                                                            false,
-                                                        );
-                                                    }
-                                                });
+                                                store_retry_audio_with_expiry(
+                                                    &retry_audio_ref,
+                                                    &app_handle,
+                                                    audio,
+                                                );
                                             }
                                             if let Some(epoch) = stt_session_epoch.as_deref() {
                                                 crate::error::emit_owned_cloud_session_invalid(
@@ -2914,21 +3070,29 @@ impl PipelineHandle {
                                                     epoch,
                                                 );
                                             }
-                                            let user_error = e.to_user_error();
-                                            *stt_error_ref.lock().unwrap_or_else(|e| e.into_inner()) =
-                                                Some((stt_control.id, user_error.clone()));
-                                            let _ = app_handle.emit("pipeline:error", user_error);
+                                            if let Some(user_error) = latch_stt_task_error_if_active(
+                                                abort_flag_ref.as_ref(),
+                                                active_session_id_ref.as_ref(),
+                                                stt_error_ref.as_ref(),
+                                                stt_control.id,
+                                                &e,
+                                            ) {
+                                                let _ = app_handle.emit("pipeline:error", user_error);
+                                            }
                                         }
                                     }
-                                    None => {}
+                                    None => {
+                                        let _ = provider.take_retry_audio();
+                                    }
                                 }
                                 break;
                             }
                         }
                     }
-                    transcript = provider.recv_transcript() => {
+                    transcript = provider.recv_transcript(), if !transcript_stream_ended => {
                         match transcript {
                             Ok(Some(TranscriptEvent::Partial { text })) => {
+                                empty_recv_guard.reset();
                                 if should_finalize_stt_task(
                                     abort_flag_ref.as_ref(),
                                     active_session_id_ref.as_ref(),
@@ -2938,6 +3102,7 @@ impl PipelineHandle {
                                 }
                             }
                             Ok(Some(TranscriptEvent::Final { text, .. })) => {
+                                empty_recv_guard.reset();
                                 if should_finalize_stt_task(
                                     abort_flag_ref.as_ref(),
                                     active_session_id_ref.as_ref(),
@@ -2951,18 +3116,53 @@ impl PipelineHandle {
                                     let _ = app_handle.emit("stt:final", &current);
                                 }
                             }
+                            Ok(Some(
+                                TranscriptEvent::SpeechStarted | TranscriptEvent::SpeechEnded,
+                            )) => {
+                                empty_recv_guard.reset();
+                            }
+                            Ok(None) => {
+                                if empty_recv_guard.record_empty() {
+                                    tracing::warn!(
+                                        provider = %provider.name(),
+                                        "STT transcript stream ended"
+                                    );
+                                    transcript_stream_ended = true;
+                                } else {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
                             Ok(Some(TranscriptEvent::Error { message })) => {
-                                tracing::error!("STT provider reported an error");
+                                let error = crate::error::AppError::Config(message);
+                                tracing::error!(
+                                    provider = %provider.name(),
+                                    error_kind = stt_error_kind(&error),
+                                    error_code = %error.to_user_error().code,
+                                    "STT provider reported an error"
+                                );
                                 if should_finalize_stt_task(
                                     abort_flag_ref.as_ref(),
                                     active_session_id_ref.as_ref(),
                                     stt_control.id,
                                 ) {
-                                    let user_error =
-                                        crate::error::AppError::Config(message.clone()).to_user_error();
-                                    *stt_error_ref.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some((stt_control.id, user_error.clone()));
-                                    let _ = app_handle.emit("pipeline:error", user_error);
+                                    if let Some(audio) = provider.take_retry_audio() {
+                                        store_retry_audio_with_expiry(
+                                            &retry_audio_ref,
+                                            &app_handle,
+                                            audio,
+                                        );
+                                    }
+                                    if let Some(user_error) = latch_stt_task_error_if_active(
+                                        abort_flag_ref.as_ref(),
+                                        active_session_id_ref.as_ref(),
+                                        stt_error_ref.as_ref(),
+                                        stt_control.id,
+                                        &error,
+                                    ) {
+                                        let _ = app_handle.emit("pipeline:error", user_error);
+                                    }
+                                } else {
+                                    let _ = provider.take_retry_audio();
                                 }
                                 // Break out of the loop — STT has failed, no point
                                 // continuing. Without break, the loop keeps running
@@ -2970,12 +3170,24 @@ impl PipelineHandle {
                                 break;
                             }
                             Err(e) => {
-                                tracing::error!("STT receive failed");
+                                tracing::error!(
+                                    provider = %provider.name(),
+                                    error_kind = stt_error_kind(&e),
+                                    error_code = %e.to_user_error().code,
+                                    "STT receive failed"
+                                );
                                 if should_finalize_stt_task(
                                     abort_flag_ref.as_ref(),
                                     active_session_id_ref.as_ref(),
                                     stt_control.id,
                                 ) {
+                                    if let Some(audio) = provider.take_retry_audio() {
+                                        store_retry_audio_with_expiry(
+                                            &retry_audio_ref,
+                                            &app_handle,
+                                            audio,
+                                        );
+                                    }
                                     if let Some(epoch) = stt_session_epoch.as_deref() {
                                         crate::error::emit_owned_cloud_session_invalid(
                                             &app_handle,
@@ -2983,14 +3195,20 @@ impl PipelineHandle {
                                             epoch,
                                         );
                                     }
-                                    let user_error = e.to_user_error();
-                                    *stt_error_ref.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some((stt_control.id, user_error.clone()));
-                                    let _ = app_handle.emit("pipeline:error", user_error);
+                                    if let Some(user_error) = latch_stt_task_error_if_active(
+                                        abort_flag_ref.as_ref(),
+                                        active_session_id_ref.as_ref(),
+                                        stt_error_ref.as_ref(),
+                                        stt_control.id,
+                                        &e,
+                                    ) {
+                                        let _ = app_handle.emit("pipeline:error", user_error);
+                                    }
+                                } else {
+                                    let _ = provider.take_retry_audio();
                                 }
                                 break;
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -3042,6 +3260,10 @@ impl PipelineHandle {
                 ) {
                     let _ = app_handle.emit("pipeline:error", user_error);
                 }
+            }
+            if !disconnected {
+                cleanup_stt_provider_best_effort(provider.as_mut(), STT_CLEANUP_DISCONNECT_TIMEOUT)
+                    .await;
             }
             // Signal that STT processing is complete
             stt_control.done.notify_one();
@@ -5693,9 +5915,13 @@ mod tests {
             .split("Err(e) => {")
             .next()
             .unwrap();
-        assert!(branch.contains("tracing::error!(\"STT provider reported an error\");"));
+        assert!(branch.contains("\"STT provider reported an error\""));
+        assert!(branch.contains("provider = %provider.name()"));
+        assert!(branch.contains("error_kind = stt_error_kind(&error)"));
+        assert!(branch.contains("error_code = %error.to_user_error().code"));
         assert!(!branch.contains("tracing::error!(\"STT error: {}\", message)"));
-        assert!(branch.contains("AppError::Config(message.clone()).to_user_error()"));
+        assert!(!branch.contains("{message}"));
+        assert!(branch.contains("latch_stt_task_error_if_active("));
     }
 
     #[test]
@@ -5713,10 +5939,20 @@ mod tests {
             "STT disconnect failed",
             "STT receive failed",
         ] {
-            assert!(worker.contains(&format!("tracing::error!(\"{message}\");")));
+            assert!(
+                worker.contains(&format!("\"{message}\"")),
+                "missing structured log for {message}"
+            );
         }
+        assert!(worker.contains("provider = %provider.name()"));
+        assert!(worker.contains("error_kind = stt_error_kind("));
+        assert!(worker.contains("error_code = %"));
+        assert!(!worker.contains("{error}"));
+        assert!(!worker.contains("{e}"));
+        assert!(!worker.contains("{message}"));
         assert!(worker.contains("provider.take_retry_audio()"));
-        assert!(worker.contains("e.to_user_error()"));
+        assert!(worker.contains("latch_stt_task_error_if_active("));
+        assert!(!worker.contains("*stt_error_ref.lock()"));
     }
 
     #[test]
@@ -7144,5 +7380,340 @@ mod tests {
             history_provider_kind(&config),
             storage::HistoryProviderKind::Local
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_transcript_recv_guard_stops_immediate_spin_and_allows_spaced_frames() {
+        let mut guard = EmptyTranscriptRecvGuard::default();
+        // Spaced keepalive/empty frames (100ms apart) should never trip the guard.
+        for _ in 0..(MAX_CONSECUTIVE_EMPTY_TRANSCRIPT_RECVS * 2) {
+            assert!(!guard.record_empty());
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        }
+
+        // Immediate consecutive Ok(None) responses (closed stream) trip at the threshold.
+        guard.reset();
+        for attempt in 1..MAX_CONSECUTIVE_EMPTY_TRANSCRIPT_RECVS {
+            assert!(
+                !guard.record_empty(),
+                "guard tripped early on attempt {attempt}"
+            );
+        }
+        assert!(guard.record_empty());
+    }
+
+    #[test]
+    fn latch_stt_task_error_if_active_deduplicates_duplicate_session_errors() {
+        let abort_flag = AtomicBool::new(false);
+        let active_session_id = AtomicU64::new(42);
+        let latch = Mutex::new(None);
+
+        let first = latch_stt_task_error_if_active(
+            &abort_flag,
+            &active_session_id,
+            &latch,
+            42,
+            &crate::error::AppError::Network("first drop".into()),
+        );
+        assert!(first.is_some());
+        assert_eq!(first.as_ref().unwrap().code, "stt_timeout");
+
+        // Second error for the same session must be deduplicated (returns None).
+        let duplicate = latch_stt_task_error_if_active(
+            &abort_flag,
+            &active_session_id,
+            &latch,
+            42,
+            &crate::error::AppError::Config("second error".into()),
+        );
+        assert!(duplicate.is_none());
+
+        // Advancing to a new session allows latching again.
+        active_session_id.store(43, Ordering::SeqCst);
+        let next_session = latch_stt_task_error_if_active(
+            &abort_flag,
+            &active_session_id,
+            &latch,
+            43,
+            &crate::error::AppError::Auth("expired".into()),
+        );
+        assert!(next_session.is_some());
+        assert_eq!(next_session.as_ref().unwrap().code, "stt_invalid_key");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_stt_provider_best_effort_bounds_hanging_disconnect_and_logs_without_secrets() {
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct CleanupProvider {
+            hang_disconnect: bool,
+            secret_error: Option<String>,
+            disconnect_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl stt::SttProvider for CleanupProvider {
+            async fn connect(&mut self, _: &stt::SttConfig) -> Result<(), crate::error::AppError> {
+                Ok(())
+            }
+            async fn send_audio(&mut self, _: &[u8]) -> Result<(), crate::error::AppError> {
+                Ok(())
+            }
+            async fn recv_transcript(
+                &mut self,
+            ) -> Result<Option<stt::TranscriptEvent>, crate::error::AppError> {
+                Ok(None)
+            }
+            async fn disconnect(&mut self) -> Result<Option<String>, crate::error::AppError> {
+                self.disconnect_calls.fetch_add(1, Ordering::SeqCst);
+                if self.hang_disconnect {
+                    std::future::pending::<()>().await;
+                }
+                if let Some(secret) = &self.secret_error {
+                    return Err(crate::error::AppError::Network(format!("bearer={secret}")));
+                }
+                Ok(None)
+            }
+            fn name(&self) -> &str {
+                "SyntheticCleanup"
+            }
+        }
+
+        let hanging_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hanging = CleanupProvider {
+            hang_disconnect: true,
+            secret_error: None,
+            disconnect_calls: hanging_calls.clone(),
+        };
+        let timeout = std::time::Duration::from_millis(250);
+        let started = tokio::time::Instant::now();
+        cleanup_stt_provider_best_effort(&mut hanging, timeout).await;
+        assert_eq!(hanging_calls.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() >= timeout);
+
+        let logs = CapturedLog::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        let err_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let secret = "super-secret-cleanup-token";
+        let mut failing = CleanupProvider {
+            hang_disconnect: false,
+            secret_error: Some(secret.to_string()),
+            disconnect_calls: err_calls.clone(),
+        };
+        cleanup_stt_provider_best_effort(&mut failing, timeout)
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+        let rendered = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(rendered.contains("provider=SyntheticCleanup"), "{rendered}");
+        assert!(rendered.contains("error_kind=\"network\""), "{rendered}");
+        assert!(!rendered.contains(secret), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn replay_retry_audio_replays_cloud_and_whisper_compat_without_retaining_or_leaking_tokens(
+    ) {
+        use crate::stt::SttProvider;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        async fn read_http_upload(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    if request.len() >= header_end + 4 + len {
+                        return request;
+                    }
+                }
+            }
+        }
+
+        // 1. CloudSttProvider: failed upload -> take_retry_audio -> replay_retry_audio with fresh token.
+        let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        let stale_cloud_token = "stale-cloud-session-secret";
+        let fresh_cloud_token = "fresh-cloud-session-secret";
+        let cloud_server = tokio::spawn(async move {
+            // First upload fails with 401 session invalid.
+            let (mut sock1, _) = cloud_listener.accept().await.unwrap();
+            let req1 = read_http_upload(&mut sock1).await;
+            let req1_headers = String::from_utf8_lossy(&req1).to_ascii_lowercase();
+            assert!(req1_headers.contains(&format!("authorization: bearer {stale_cloud_token}")));
+            let body1 = r#"{"error":{"code":"AUTH_SESSION_INVALID"}}"#;
+            sock1
+                .write_all(
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                        body1.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // Replay upload succeeds with the fresh token.
+            let (mut sock2, _) = cloud_listener.accept().await.unwrap();
+            let req2 = read_http_upload(&mut sock2).await;
+            let req2_headers = String::from_utf8_lossy(&req2).to_ascii_lowercase();
+            assert!(req2_headers.contains(&format!("authorization: bearer {fresh_cloud_token}")));
+            let body2 = r#"{"text":"replayed cloud text"}"#;
+            sock2
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                        body2.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut cloud_provider = stt::cloud::CloudSttProvider::with_client(
+            format!("http://{cloud_addr}"),
+            client.clone(),
+        );
+        cloud_provider
+            .connect(&stt::SttConfig {
+                api_key: stale_cloud_token.to_string(),
+                language: Some("en".to_string()),
+                managed_audio: None,
+                ..stt::SttConfig::default()
+            })
+            .await
+            .unwrap();
+        cloud_provider.send_audio(&[4u8; 64]).await.unwrap();
+        assert!(matches!(
+            cloud_provider.disconnect().await,
+            Err(crate::error::AppError::CloudSessionInvalid)
+        ));
+
+        let mut cloud_retry = cloud_provider
+            .take_retry_audio()
+            .expect("cloud retry audio should be retained after failed upload");
+        assert!(cloud_retry.config.api_key.is_empty());
+
+        let logs = CapturedLog::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let replayed = replay_retry_audio(
+            &mut cloud_retry,
+            fresh_cloud_token.to_string(),
+            client.clone(),
+            cancel_rx,
+        )
+        .with_subscriber(subscriber)
+        .await
+        .expect("replay should not be cancelled")
+        .expect("cloud replay should succeed");
+        assert_eq!(replayed.as_deref(), Some("replayed cloud text"));
+        assert!(cloud_retry.config.api_key.is_empty());
+        cloud_server.await.unwrap();
+
+        let rendered = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(!rendered.contains(stale_cloud_token), "{rendered}");
+        assert!(!rendered.contains(fresh_cloud_token), "{rendered}");
+
+        // 2. WhisperCompat replay remains preserved.
+        let whisper_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let whisper_addr = whisper_listener.local_addr().unwrap();
+        let whisper_token = "fresh-whisper-secret";
+        let whisper_server = tokio::spawn(async move {
+            let (mut sock, _) = whisper_listener.accept().await.unwrap();
+            let req = read_http_upload(&mut sock).await;
+            let headers = String::from_utf8_lossy(&req).to_ascii_lowercase();
+            assert!(headers.contains(&format!("authorization: bearer {whisper_token}")));
+            let body = r#"{"text":"replayed whisper text"}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut whisper_retry = crate::retry_audio::RetryAudio::new(
+            stt::whisper_compat::WhisperCompatConfig {
+                provider_name: "custom-whisper".to_string(),
+                endpoint: format!("http://{whisper_addr}/v1/audio/transcriptions"),
+                model: "whisper-1".to_string(),
+                extra_fields: vec![],
+                api_key_required: true,
+            },
+            stt::SttConfig {
+                api_key: "stripped-on-capture".to_string(),
+                ..stt::SttConfig::default()
+            },
+            vec![5u8; 64],
+        )
+        .unwrap();
+        assert!(whisper_retry.config.api_key.is_empty());
+        let (_w_cancel_tx, w_cancel_rx) = tokio::sync::watch::channel(false);
+        let whisper_replayed = replay_retry_audio(
+            &mut whisper_retry,
+            whisper_token.to_string(),
+            client,
+            w_cancel_rx,
+        )
+        .await
+        .expect("whisper replay should not be cancelled")
+        .expect("whisper replay should succeed");
+        assert_eq!(whisper_replayed.as_deref(), Some("replayed whisper text"));
+        assert!(whisper_retry.config.api_key.is_empty());
+        whisper_server.await.unwrap();
     }
 }
