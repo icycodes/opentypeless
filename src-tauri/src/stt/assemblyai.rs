@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error as WsError, Message},
+};
 
 use crate::error::AppError;
 
@@ -12,12 +15,14 @@ type WsStream =
 
 // AssemblyAI Universal Streaming (v3) rejects binary frames outside 50-1000 ms.
 // OpenTypeless capture defaults to 20 ms chunks, so we re-buffer before send.
+const PROVIDER_NAME: &str = "assemblyai";
 const MIN_CHUNK_MS: u32 = 50;
 const TARGET_CHUNK_MS: u32 = 100;
 const MAX_CHUNK_MS: u32 = 1000;
 const BYTES_PER_SAMPLE: u32 = 2; // PCM s16le mono
 const SPEECH_MODEL: &str = "universal-3-5-pro";
 const TERMINATION_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECT_RETRIES: u32 = 2;
 
 pub struct AssemblyAiProvider {
     ws: Option<WsStream>,
@@ -75,6 +80,29 @@ impl AssemblyAiProvider {
             .unwrap_or_else(|| Self::build_url(sample_rate))
     }
 
+    fn build_request(url: &str, api_key: &str) -> Result<http::Request<()>, AppError> {
+        let uri = url
+            .parse::<http::Uri>()
+            .map_err(|e| AppError::Config(e.to_string()))?;
+        let host = uri
+            .authority()
+            .map(http::uri::Authority::as_str)
+            .ok_or_else(|| AppError::Config("AssemblyAI endpoint has no host".to_string()))?;
+        http::Request::builder()
+            .uri(uri.clone())
+            .header("Authorization", api_key)
+            .header("Host", host)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header(
+                "Sec-WebSocket-Key",
+                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+            )
+            .body(())
+            .map_err(|e| AppError::Config(e.to_string()))
+    }
+
     fn bytes_for_ms(&self, ms: u32) -> usize {
         let rate = self.sample_rate.max(1);
         (rate as usize) * (ms as usize) * (BYTES_PER_SAMPLE as usize) / 1000
@@ -127,6 +155,22 @@ impl AssemblyAiProvider {
     }
 }
 
+fn map_connect_error(error: WsError) -> AppError {
+    match error {
+        WsError::Http(response) if response.status() == 401 || response.status() == 403 => {
+            AppError::Auth(format!(
+                "AssemblyAI authentication failed ({})",
+                response.status()
+            ))
+        }
+        WsError::Http(response) => AppError::Api {
+            status: response.status().as_u16(),
+            body: response.status().to_string(),
+        },
+        other => AppError::Network(other.to_string()),
+    }
+}
+
 fn parse_transcript_message(text: &str) -> Result<Option<TranscriptEvent>, AppError> {
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| AppError::Config(e.to_string()))?;
@@ -135,8 +179,10 @@ fn parse_transcript_message(text: &str) -> Result<Option<TranscriptEvent>, AppEr
     match msg_type {
         "Begin" => {
             tracing::info!(
-                "AssemblyAI session started: {}",
-                v["id"].as_str().unwrap_or("")
+                provider = PROVIDER_NAME,
+                phase = "session",
+                session_id = v["id"].as_str().unwrap_or(""),
+                "AssemblyAI session started"
             );
             Ok(None)
         }
@@ -162,7 +208,11 @@ fn parse_transcript_message(text: &str) -> Result<Option<TranscriptEvent>, AppEr
             }
         }
         "Termination" => {
-            tracing::info!("AssemblyAI session terminated");
+            tracing::info!(
+                provider = PROVIDER_NAME,
+                phase = "disconnect",
+                "AssemblyAI session terminated"
+            );
             Ok(Some(TranscriptEvent::SpeechEnded))
         }
         "Error" => {
@@ -214,6 +264,14 @@ async fn read_until_termination_with_timeout(
                 _ => {}
             },
             Ok(Some(Ok(Message::Close(_))) | None) => {
+                if !final_text.is_empty() {
+                    tracing::warn!(
+                        provider = PROVIDER_NAME,
+                        phase = "disconnect",
+                        "AssemblyAI WebSocket closed before Termination; preserving finalized transcript"
+                    );
+                    return Ok(Some(final_text));
+                }
                 return Err(AppError::Network(
                     "AssemblyAI WebSocket closed before Termination".to_string(),
                 ));
@@ -240,43 +298,45 @@ impl SttProvider for AssemblyAiProvider {
 
         let mut attempt = 0u32;
         loop {
-            let request = http::Request::builder()
-                .uri(&url)
-                .header("Authorization", &config.api_key)
-                .header("Host", "streaming.assemblyai.com")
-                .header("Connection", "Upgrade")
-                .header("Upgrade", "websocket")
-                .header("Sec-WebSocket-Version", "13")
-                .header(
-                    "Sec-WebSocket-Key",
-                    tokio_tungstenite::tungstenite::handshake::client::generate_key(),
-                )
-                .body(())
-                .map_err(|e| AppError::Config(e.to_string()))?;
+            let request = Self::build_request(&url, &config.api_key)?;
 
             match connect_async(request).await {
                 Ok((ws, _)) => {
                     self.ws = Some(ws);
                     tracing::info!(
-                        "AssemblyAI WebSocket connected (re-buffer {}-{} ms for v3)",
-                        MIN_CHUNK_MS,
-                        TARGET_CHUNK_MS
+                        provider = PROVIDER_NAME,
+                        attempt = attempt + 1,
+                        phase = "connect",
+                        min_chunk_ms = MIN_CHUNK_MS,
+                        target_chunk_ms = TARGET_CHUNK_MS,
+                        "AssemblyAI WebSocket connected"
                     );
                     return Ok(());
                 }
-                Err(e) if attempt < 2 => {
+                Err(e) => {
+                    let error = map_connect_error(e);
+                    if !error.is_retryable() || attempt >= MAX_CONNECT_RETRIES {
+                        tracing::error!(
+                            provider = PROVIDER_NAME,
+                            attempt = attempt + 1,
+                            phase = "connect",
+                            retryable = error.is_retryable(),
+                            error = %error,
+                            "AssemblyAI connect failed"
+                        );
+                        return Err(error);
+                    }
+
                     tracing::warn!(
-                        "AssemblyAI connect failed (attempt {}/3): {}",
-                        attempt + 1,
-                        e
+                        provider = PROVIDER_NAME,
+                        attempt = attempt + 1,
+                        phase = "connect",
+                        error = %error,
+                        "AssemblyAI connect failed; retrying"
                     );
                     attempt += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        1000 * 2u64.pow(attempt - 1),
-                    ))
-                    .await;
+                    tokio::time::sleep(Duration::from_millis(1000 * 2u64.pow(attempt - 1))).await;
                 }
-                Err(e) => return Err(AppError::Network(e.to_string())),
             }
         }
     }
@@ -298,16 +358,38 @@ impl SttProvider for AssemblyAiProvider {
         match ws.next().await {
             Some(Ok(Message::Text(text))) => parse_transcript_message(&text),
             Some(Ok(Message::Close(_))) => {
-                tracing::info!("AssemblyAI WebSocket closed");
-                Ok(None)
+                self.ws = None;
+                tracing::warn!(
+                    provider = PROVIDER_NAME,
+                    phase = "recv",
+                    "AssemblyAI WebSocket closed unexpectedly"
+                );
+                Err(AppError::Network(
+                    "AssemblyAI WebSocket closed unexpectedly".to_string(),
+                ))
+            }
+            None => {
+                self.ws = None;
+                tracing::warn!(
+                    provider = PROVIDER_NAME,
+                    phase = "recv",
+                    "AssemblyAI WebSocket stream ended unexpectedly"
+                );
+                Err(AppError::Network(
+                    "AssemblyAI WebSocket stream ended unexpectedly".to_string(),
+                ))
             }
             Some(Err(e)) => {
-                tracing::error!("AssemblyAI WebSocket error: {}", e);
-                Ok(Some(TranscriptEvent::Error {
-                    message: e.to_string(),
-                }))
+                self.ws = None;
+                tracing::error!(
+                    provider = PROVIDER_NAME,
+                    phase = "recv",
+                    error = %e,
+                    "AssemblyAI WebSocket error"
+                );
+                Err(AppError::Network(e.to_string()))
             }
-            _ => Ok(None),
+            Some(Ok(_)) => Ok(None),
         }
     }
 
@@ -323,12 +405,20 @@ impl SttProvider for AssemblyAiProvider {
             let final_text = read_until_termination(&mut ws).await?;
             let _ = ws.close(None).await;
             self.pending.clear();
-            tracing::info!("AssemblyAI disconnected");
+            tracing::info!(
+                provider = PROVIDER_NAME,
+                phase = "disconnect",
+                "AssemblyAI disconnected"
+            );
             return Ok(final_text);
         }
         self.ws = None;
         self.pending.clear();
-        tracing::info!("AssemblyAI disconnected");
+        tracing::info!(
+            provider = PROVIDER_NAME,
+            phase = "disconnect",
+            "AssemblyAI disconnected"
+        );
         Ok(None)
     }
 
@@ -340,7 +430,14 @@ impl SttProvider for AssemblyAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
     use tokio_tungstenite::accept_async;
 
     fn test_config() -> SttConfig {
@@ -653,11 +750,12 @@ mod tests {
         provider.connect(&test_config()).await.unwrap();
 
         let error = provider.disconnect().await.unwrap_err();
+        assert!(matches!(error, AppError::Network(_)));
         assert!(error.to_string().contains("closed before Termination"));
         server.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn timeout_before_termination_is_incomplete_shutdown() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -681,6 +779,231 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, AppError::Timeout(_)));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn build_request_derives_host_dynamically_from_uri() {
+        let default_req =
+            AssemblyAiProvider::build_request(&AssemblyAiProvider::build_url(16_000), "secret-key")
+                .unwrap();
+        assert_eq!(default_req.headers()["Host"], "streaming.assemblyai.com");
+
+        let custom_req =
+            AssemblyAiProvider::build_request("ws://127.0.0.1:43210/v3/ws", "secret-key").unwrap();
+        assert_eq!(custom_req.headers()["Host"], "127.0.0.1:43210");
+    }
+
+    #[test]
+    fn map_connect_error_classifies_http_status_and_retryability() {
+        for status in [401u16, 403u16] {
+            let response = tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(status)
+                .body(Some(b"sensitive-body".to_vec()))
+                .unwrap();
+            let error = map_connect_error(WsError::Http(response));
+            assert!(matches!(error, AppError::Auth(_)));
+            assert!(!error.is_retryable());
+            assert!(!error.to_string().contains("sensitive-body"));
+        }
+
+        let rate_limited = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(429)
+            .body(Some(b"sensitive-body".to_vec()))
+            .unwrap();
+        let error = map_connect_error(WsError::Http(rate_limited));
+        assert!(matches!(error, AppError::Api { status: 429, .. }));
+        assert!(!error.is_retryable());
+        assert!(!error.to_string().contains("sensitive-body"));
+
+        let unavailable = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(503)
+            .body(Some(b"sensitive-body".to_vec()))
+            .unwrap();
+        let error = map_connect_error(WsError::Http(unavailable));
+        assert!(matches!(error, AppError::Api { status: 503, .. }));
+        assert!(error.is_retryable());
+        assert!(!error.to_string().contains("sensitive-body"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_fast_fails_on_401_without_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected_host = format!("host: {address}");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                server_attempts.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let read = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
+                assert!(
+                    req.contains(&expected_host),
+                    "expected dynamic Host header `{expected_host}` in request: {req}"
+                );
+                stream
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut config = test_config();
+        config.api_key = "super-secret-assemblyai-key".to_string();
+        let mut provider = AssemblyAiProvider::with_url(format!("ws://{address}"));
+        let started = tokio::time::Instant::now();
+        let error = provider.connect(&config).await.unwrap_err();
+        let elapsed = started.elapsed();
+        server.abort();
+
+        assert!(matches!(error, AppError::Auth(_)));
+        assert!(!error.is_retryable());
+        assert!(!error.to_string().contains("super-secret-assemblyai-key"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(elapsed, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_retries_transient_503_then_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected_host = format!("host: {address}");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            let (mut first_stream, _) = listener.accept().await.unwrap();
+            server_attempts.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let read = first_stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
+            assert!(
+                req.contains(&expected_host),
+                "expected dynamic Host header `{expected_host}` in request: {req}"
+            );
+            first_stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            let (second_stream, _) = listener.accept().await.unwrap();
+            server_attempts.fetch_add(1, Ordering::SeqCst);
+            let mut ws = accept_async(second_stream).await.unwrap();
+            let terminate = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&terminate).unwrap()["type"],
+                "Terminate"
+            );
+            ws.send(Message::Text(
+                serde_json::json!({"type": "Termination"}).to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let mut provider = AssemblyAiProvider::with_url(format!("ws://{address}"));
+        let started = tokio::time::Instant::now();
+        provider.connect(&test_config()).await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+
+        assert_eq!(provider.disconnect().await.unwrap(), None);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_close_after_final_turn_preserves_transcript() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "Turn",
+                    "end_of_turn": true,
+                    "turn_is_formatted": true,
+                    "transcript": "preserved final transcript"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.close(None).await.unwrap();
+        });
+
+        let mut provider = AssemblyAiProvider::with_url(format!("ws://{address}"));
+        provider.connect(&test_config()).await.unwrap();
+
+        let result = provider.disconnect().await.unwrap();
+        assert_eq!(result.as_deref(), Some("preserved final transcript"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recv_transcript_keeps_server_error_and_fails_on_unexpected_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "Error",
+                    "error": "server side warning"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.close(None).await.unwrap();
+        });
+
+        let mut provider = AssemblyAiProvider::with_url(format!("ws://{address}"));
+        provider.connect(&test_config()).await.unwrap();
+
+        let first = provider.recv_transcript().await.unwrap();
+        assert!(matches!(
+            first,
+            Some(TranscriptEvent::Error { ref message }) if message == "server side warning"
+        ));
+        assert!(provider.ws.is_some());
+
+        let second = provider.recv_transcript().await.unwrap_err();
+        assert!(matches!(second, AppError::Network(_)));
+        assert!(provider.ws.is_none());
+        assert!(provider.recv_transcript().await.unwrap().is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recv_transcript_clears_ws_and_errors_on_abrupt_mid_stream_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            drop(ws);
+        });
+
+        let mut provider = AssemblyAiProvider::with_url(format!("ws://{address}"));
+        provider.connect(&test_config()).await.unwrap();
+
+        let error = provider.recv_transcript().await.unwrap_err();
+        assert!(matches!(error, AppError::Network(_)));
+        assert!(provider.ws.is_none());
+        assert!(provider.recv_transcript().await.unwrap().is_none());
         server.await.unwrap();
     }
 }
