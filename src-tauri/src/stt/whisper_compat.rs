@@ -20,9 +20,31 @@ pub struct WhisperCompatConfig {
 /// Keeps the resulting WAV under 25 MB (OpenAI/Groq limit).
 const MAX_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_TRANSCRIPTION_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UPLOAD_ATTEMPTS: u32 = 3;
+const PAYLOAD_KIND_WAV: &str = "wav";
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 // Three HTTP attempts, two backoffs (1s + 2s), and a small finalization margin.
 pub const FINALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(198);
+
+fn retry_backoff(attempt_number: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(1000 * 2u64.pow(attempt_number.saturating_sub(1)))
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn is_retryable_transport_error(error: &reqwest::Error) -> bool {
+    if error.is_builder()
+        || error.is_redirect()
+        || error.is_status()
+        || error.is_body()
+        || error.is_decode()
+    {
+        return false;
+    }
+    error.is_timeout() || error.is_connect() || error.is_request()
+}
 
 fn upload_error(error: reqwest::Error) -> AppError {
     if error.is_timeout() {
@@ -139,7 +161,11 @@ impl SttProvider for WhisperCompatProvider {
 
         let audio_len_secs = self.audio_buffer.len() as f64 / (config.sample_rate as f64 * 2.0);
         let wav_data = Self::build_wav(&self.audio_buffer, config.sample_rate);
+        let payload_bytes = wav_data.len();
         tracing::info!(
+            provider = %self.provider_config.provider_name,
+            payload_kind = PAYLOAD_KIND_WAV,
+            payload_bytes,
             "{}: sending {:.1}s of audio for transcription",
             self.provider_config.provider_name,
             audio_len_secs
@@ -147,6 +173,7 @@ impl SttProvider for WhisperCompatProvider {
 
         let mut attempt = 0u32;
         loop {
+            let attempt_number = attempt + 1;
             let file_part = reqwest::multipart::Part::bytes(wav_data.clone())
                 .file_name("audio.wav")
                 .mime_str("audio/wav")
@@ -178,7 +205,9 @@ impl SttProvider for WhisperCompatProvider {
                 request = request.header("Authorization", format!("Bearer {}", config.api_key));
             }
 
+            let attempt_started = tokio::time::Instant::now();
             let resp_result = request.send().await;
+            let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
 
             match resp_result {
                 Ok(resp) => {
@@ -207,6 +236,12 @@ impl SttProvider for WhisperCompatProvider {
                             .to_string();
 
                         tracing::info!(
+                            provider = %self.provider_config.provider_name,
+                            attempt = attempt_number,
+                            status = status.as_u16(),
+                            payload_kind = PAYLOAD_KIND_WAV,
+                            payload_bytes,
+                            elapsed_ms,
                             "{} transcription: {} chars",
                             self.provider_config.provider_name,
                             text.len()
@@ -214,41 +249,87 @@ impl SttProvider for WhisperCompatProvider {
 
                         self.audio_buffer.clear();
                         return Ok(if text.is_empty() { None } else { Some(text) });
-                    } else if status.as_u16() >= 500 && attempt < 2 {
+                    } else if is_retryable_status(status) && attempt_number < MAX_UPLOAD_ATTEMPTS {
+                        let kind = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                            "rate limited"
+                        } else {
+                            "server error"
+                        };
                         tracing::warn!(
-                            "{} server error {} (attempt {}/3)",
+                            provider = %self.provider_config.provider_name,
+                            attempt = attempt_number,
+                            status = status.as_u16(),
+                            payload_kind = PAYLOAD_KIND_WAV,
+                            payload_bytes,
+                            elapsed_ms,
+                            "{} {} {} (attempt {}/{})",
                             self.provider_config.provider_name,
+                            kind,
                             status,
-                            attempt + 1
+                            attempt_number,
+                            MAX_UPLOAD_ATTEMPTS
                         );
                         attempt += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            1000 * 2u64.pow(attempt - 1),
-                        ))
-                        .await;
+                        tokio::time::sleep(retry_backoff(attempt)).await;
                         continue;
                     } else {
-                        tracing::error!("{} HTTP {}", self.provider_config.provider_name, status);
+                        tracing::error!(
+                            provider = %self.provider_config.provider_name,
+                            attempt = attempt_number,
+                            status = status.as_u16(),
+                            payload_kind = PAYLOAD_KIND_WAV,
+                            payload_bytes,
+                            elapsed_ms,
+                            "{} HTTP {}",
+                            self.provider_config.provider_name,
+                            status
+                        );
                         return Err(AppError::Api {
                             status: status.as_u16(),
                             body: String::new(),
                         });
                     }
                 }
-                Err(e) if e.is_timeout() && attempt < 2 => {
+                Err(e)
+                    if is_retryable_transport_error(&e) && attempt_number < MAX_UPLOAD_ATTEMPTS =>
+                {
+                    let kind = if e.is_timeout() {
+                        "timeout"
+                    } else if e.is_connect() {
+                        "connect error"
+                    } else {
+                        "transport error"
+                    };
                     tracing::warn!(
-                        "{} timeout (attempt {}/3)",
+                        provider = %self.provider_config.provider_name,
+                        attempt = attempt_number,
+                        status = 0u16,
+                        payload_kind = PAYLOAD_KIND_WAV,
+                        payload_bytes,
+                        elapsed_ms,
+                        "{} {} (attempt {}/{})",
                         self.provider_config.provider_name,
-                        attempt + 1
+                        kind,
+                        attempt_number,
+                        MAX_UPLOAD_ATTEMPTS
                     );
                     attempt += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        1000 * 2u64.pow(attempt - 1),
-                    ))
-                    .await;
+                    tokio::time::sleep(retry_backoff(attempt)).await;
                     continue;
                 }
-                Err(e) => return Err(upload_error(e)),
+                Err(e) => {
+                    tracing::error!(
+                        provider = %self.provider_config.provider_name,
+                        attempt = attempt_number,
+                        status = e.status().map_or(0u16, |s| s.as_u16()),
+                        payload_kind = PAYLOAD_KIND_WAV,
+                        payload_bytes,
+                        elapsed_ms,
+                        "{} upload transport failed",
+                        self.provider_config.provider_name
+                    );
+                    return Err(upload_error(e));
+                }
             }
         }
     }
@@ -731,5 +812,375 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+    }
+
+    async fn read_upload_async(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let received = socket.read(&mut buffer).await.unwrap();
+            assert!(received > 0, "upload ended before the complete request");
+            request.extend_from_slice(&buffer[..received]);
+            assert!(request.len() <= 64 * 1024, "test upload exceeded its bound");
+            let Some(headers_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..headers_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|length| length.trim().parse::<usize>().unwrap())
+                })
+                .expect("multipart upload has a content length");
+            if request.len() >= headers_end + 4 + content_length {
+                return request;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_backoff_sleeps_exponentially() {
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(retry_backoff(1)).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+        tokio::time::sleep(retry_backoff(2)).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_429_retries_with_backoff_and_emits_structured_fields() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        let captured = CapturedLog::default();
+        let subscriber = captured.subscriber(tracing::Level::INFO);
+        let secret = "synthetic-429-secret-token";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_upload_async(&mut socket).await;
+                server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status_line, body) = if attempt < 2 {
+                    (
+                        "HTTP/1.1 429 Too Many Requests",
+                        format!("rate limited {secret}"),
+                    )
+                } else {
+                    ("HTTP/1.1 200 OK", r#"{"text":"recovered-429"}"#.to_string())
+                };
+                let response = format!(
+                    "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut provider = WhisperCompatProvider::with_client(
+            WhisperCompatConfig {
+                provider_name: "test-whisper".into(),
+                endpoint: format!("http://{address}/v1/audio/transcriptions"),
+                model: "test-model".into(),
+                extra_fields: vec![],
+                api_key_required: true,
+            },
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        provider
+            .connect(&SttConfig {
+                api_key: secret.into(),
+                ..SttConfig::default()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[1, 0, 2, 0]).await.unwrap();
+
+        let transcript = provider
+            .disconnect()
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(transcript.as_deref(), Some("recovered-429"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(provider.take_retry_audio().is_none());
+
+        let logs = captured.text();
+        assert!(logs.contains("provider=test-whisper"), "{logs}");
+        assert!(logs.contains("attempt=1"), "{logs}");
+        assert!(logs.contains("attempt=2"), "{logs}");
+        assert!(logs.contains("attempt=3"), "{logs}");
+        assert!(logs.contains("status=429"), "{logs}");
+        assert!(logs.contains("status=200"), "{logs}");
+        assert!(logs.contains("payload_kind=\"wav\""), "{logs}");
+        assert!(logs.contains("payload_bytes=48"), "{logs}");
+        assert!(logs.contains("elapsed_ms="), "{logs}");
+        assert!(!logs.contains(secret), "{logs}");
+        assert!(!logs.contains("Authorization"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn rate_limited_429_exhausts_after_three_attempts_and_keeps_retry_audio() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        let captured = CapturedLog::default();
+        let subscriber = captured.subscriber(tracing::Level::WARN);
+        let secret = "synthetic-429-exhausted-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_upload_async(&mut socket).await;
+                server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = format!("still limited {secret}");
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut provider = WhisperCompatProvider::with_client(
+            WhisperCompatConfig {
+                provider_name: "test-whisper".into(),
+                endpoint: format!("http://{address}/v1/audio/transcriptions"),
+                model: "test-model".into(),
+                extra_fields: vec![],
+                api_key_required: true,
+            },
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        provider
+            .connect(&SttConfig {
+                api_key: secret.into(),
+                ..SttConfig::default()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[3, 0, 4, 0]).await.unwrap();
+
+        let error = provider
+            .disconnect()
+            .with_subscriber(subscriber)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(matches!(error, AppError::Api { status: 429, ref body } if body.is_empty()));
+        assert!(!error.to_string().contains(secret));
+        assert_eq!(provider.take_retry_audio().unwrap().pcm, [3, 0, 4, 0]);
+        let logs = captured.text();
+        assert!(logs.contains("attempt=3"), "{logs}");
+        assert!(logs.contains("status=429"), "{logs}");
+        assert!(!logs.contains(secret), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn transient_tcp_reset_retries_and_recovers() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        let captured = CapturedLog::default();
+        let subscriber = captured.subscriber(tracing::Level::INFO);
+        let secret = "synthetic-reset-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: accept and drop immediately without HTTP response.
+            let (socket, _) = listener.accept().await.unwrap();
+            server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(socket);
+
+            // Attempt 2: succeed normally.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_upload_async(&mut socket).await;
+            server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = r#"{"text":"recovered-after-reset"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut provider = WhisperCompatProvider::with_client(
+            WhisperCompatConfig {
+                provider_name: "test-whisper".into(),
+                endpoint: format!("http://{address}/v1/audio/transcriptions"),
+                model: "test-model".into(),
+                extra_fields: vec![],
+                api_key_required: true,
+            },
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        provider
+            .connect(&SttConfig {
+                api_key: secret.into(),
+                ..SttConfig::default()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[5, 0, 6, 0]).await.unwrap();
+
+        let transcript = provider
+            .disconnect()
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(transcript.as_deref(), Some("recovered-after-reset"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let logs = captured.text();
+        assert!(logs.contains("attempt=1"), "{logs}");
+        assert!(logs.contains("status=0"), "{logs}");
+        assert!(logs.contains("attempt=2"), "{logs}");
+        assert!(logs.contains("status=200"), "{logs}");
+        assert!(logs.contains("payload_kind=\"wav\""), "{logs}");
+        assert!(logs.contains("elapsed_ms="), "{logs}");
+        assert!(!logs.contains(secret), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn connect_error_retries_up_to_three_attempts_and_keeps_retry_audio() {
+        use tracing::instrument::WithSubscriber;
+
+        let captured = CapturedLog::default();
+        let subscriber = captured.subscriber(tracing::Level::WARN);
+        let secret = "synthetic-connect-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut provider = WhisperCompatProvider::with_client(
+            WhisperCompatConfig {
+                provider_name: "test-whisper".into(),
+                endpoint: format!("http://{address}/v1/audio/transcriptions"),
+                model: "test-model".into(),
+                extra_fields: vec![],
+                api_key_required: true,
+            },
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        provider
+            .connect(&SttConfig {
+                api_key: secret.into(),
+                ..SttConfig::default()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[7, 0, 8, 0]).await.unwrap();
+
+        let error = provider
+            .disconnect()
+            .with_subscriber(subscriber)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, AppError::Network(_)), "{error:?}");
+        assert!(!error.to_string().contains(secret));
+        assert_eq!(provider.take_retry_audio().unwrap().pcm, [7, 0, 8, 0]);
+        let logs = captured.text();
+        assert!(logs.contains("(attempt 1/3)"), "{logs}");
+        assert!(logs.contains("(attempt 2/3)"), "{logs}");
+        assert!(logs.contains("attempt=3"), "{logs}");
+        assert!(logs.contains("status=0"), "{logs}");
+        assert!(logs.contains("payload_kind=\"wav\""), "{logs}");
+        assert!(!logs.contains(secret), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn auth_401_and_403_fast_fail_without_retries_or_token_leakage() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        for status_code in [401u16, 403u16] {
+            let captured = CapturedLog::default();
+            let subscriber = captured.subscriber(tracing::Level::WARN);
+            let secret = "synthetic-auth-secret-token";
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_attempts = attempts.clone();
+
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_upload_async(&mut socket).await;
+                server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = format!("unauthorized {secret}");
+                let response = format!(
+                    "HTTP/1.1 {status_code} Denied\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+
+            let mut provider = WhisperCompatProvider::with_client(
+                WhisperCompatConfig {
+                    provider_name: "test-whisper".into(),
+                    endpoint: format!("http://{address}/v1/audio/transcriptions"),
+                    model: "test-model".into(),
+                    extra_fields: vec![],
+                    api_key_required: true,
+                },
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+            );
+            provider
+                .connect(&SttConfig {
+                    api_key: secret.into(),
+                    ..SttConfig::default()
+                })
+                .await
+                .unwrap();
+            provider.send_audio(&[9, 0, 10, 0]).await.unwrap();
+
+            let error = provider
+                .disconnect()
+                .with_subscriber(subscriber)
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(
+                matches!(
+                    error,
+                    AppError::Api { status, ref body } if status == status_code && body.is_empty()
+                ),
+                "unexpected error for {status_code}: {error:?}"
+            );
+            assert!(!error.to_string().contains(secret));
+            assert_eq!(provider.take_retry_audio().unwrap().pcm, [9, 0, 10, 0]);
+            let logs = captured.text();
+            assert!(logs.contains("provider=test-whisper"), "{logs}");
+            assert!(logs.contains("attempt=1"), "{logs}");
+            assert!(logs.contains(&format!("status={status_code}")), "{logs}");
+            assert!(logs.contains("payload_kind=\"wav\""), "{logs}");
+            assert!(logs.contains("payload_bytes=48"), "{logs}");
+            assert!(logs.contains("elapsed_ms="), "{logs}");
+            assert!(!logs.contains("attempt=2"), "{logs}");
+            assert!(!logs.contains(secret), "{logs}");
+        }
     }
 }

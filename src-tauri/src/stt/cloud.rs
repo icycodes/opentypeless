@@ -28,9 +28,32 @@ pub struct CloudSttProvider {
 const MAX_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_TRANSCRIPT_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 65536;
+const MAX_UPLOAD_ATTEMPTS: u32 = 3;
+const PAYLOAD_KIND_WAV: &str = "wav";
+const PAYLOAD_KIND_OGG_OPUS: &str = "ogg_opus";
 const WAV_HEADER_BYTES: u64 = 44;
 const MANAGED_INTENT_WARMUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(4 * 60);
 const MANAGED_INTENT_WARMUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn retry_backoff(attempt_number: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(1000 * 2u64.pow(attempt_number.saturating_sub(1)))
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn is_retryable_transport_error(error: &reqwest::Error) -> bool {
+    if error.is_builder()
+        || error.is_redirect()
+        || error.is_status()
+        || error.is_body()
+        || error.is_decode()
+    {
+        return false;
+    }
+    error.is_timeout() || error.is_connect() || error.is_request()
+}
 
 #[derive(Default)]
 struct ManagedIntentWarmupGate {
@@ -131,6 +154,7 @@ struct CloudAudioPayload {
     bytes: Vec<u8>,
     file_name: &'static str,
     mime_type: &'static str,
+    kind: &'static str,
 }
 
 fn parse_cloud_transcript(body: &str) -> Result<Option<String>, AppError> {
@@ -243,13 +267,15 @@ impl CloudSttProvider {
         pcm: Vec<u8>,
         config: &SttConfig,
     ) -> Result<CloudAudioPayload, AppError> {
+        let managed_audio_worker = self.managed_audio_worker.take();
+        let managed_audio_failed = std::mem::replace(&mut self.managed_audio_failed, false);
         let wav = WhisperCompatProvider::build_wav(&pcm, config.sample_rate);
         let Some(managed_config) = config.managed_audio else {
-            self.managed_audio_worker.take();
             return Ok(CloudAudioPayload {
                 bytes: wav,
                 file_name: "audio.wav",
                 mime_type: "audio/wav",
+                kind: PAYLOAD_KIND_WAV,
             });
         };
 
@@ -257,17 +283,18 @@ impl CloudSttProvider {
             ManagedAudioPayloadKind::Wav => {
                 // Preserve the historical short-recording payload byte for byte.
                 // Dropping the sender lets the worker exit without delaying stop().
-                self.managed_audio_worker.take();
+                drop(managed_audio_worker);
                 Ok(CloudAudioPayload {
                     bytes: wav,
                     file_name: "audio.wav",
                     mime_type: "audio/wav",
+                    kind: PAYLOAD_KIND_WAV,
                 })
             }
             ManagedAudioPayloadKind::OggOpus => {
                 let input_samples = (pcm.len() / 2) as u64;
-                let worker_result = match self.managed_audio_worker.take() {
-                    Some(worker) if !self.managed_audio_failed => Some(worker.finish().await),
+                let worker_result = match managed_audio_worker {
+                    Some(worker) if !managed_audio_failed => Some(worker.finish().await),
                     Some(_) | None => None,
                 };
                 let encoded = match worker_result {
@@ -304,6 +331,7 @@ impl CloudSttProvider {
                     bytes: encoded.bytes,
                     file_name: "audio.ogg",
                     mime_type: "audio/ogg; codecs=opus",
+                    kind: PAYLOAD_KIND_OGG_OPUS,
                 })
             }
         }
@@ -400,11 +428,16 @@ impl SttProvider for CloudSttProvider {
     async fn disconnect(&mut self) -> Result<Option<String>, AppError> {
         let config = match self.stt_config.take() {
             Some(config) => config,
-            None => return Ok(None),
+            None => {
+                self.managed_audio_worker.take();
+                self.managed_audio_failed = false;
+                return Ok(None);
+            }
         };
 
         if self.audio_buffer.is_empty() {
             self.managed_audio_worker.take();
+            self.managed_audio_failed = false;
             tracing::info!("Cloud STT: no audio buffered, skipping");
             return Ok(None);
         }
@@ -412,17 +445,23 @@ impl SttProvider for CloudSttProvider {
         let pcm = std::mem::take(&mut self.audio_buffer);
         let audio_len_secs = pcm.len() as f64 / (config.sample_rate as f64 * 2.0);
         let payload = self.build_payload(pcm, &config).await?;
-        let request_timeout = crate::cloud_request::stt_timeout(payload.bytes.len());
+        let payload_bytes = payload.bytes.len();
+        let request_timeout = crate::cloud_request::stt_timeout(payload_bytes);
+        let provider_name = self.name();
         tracing::info!(
+            provider = provider_name,
+            payload_kind = payload.kind,
+            payload_bytes,
             "Cloud STT: sending {:.1}s of audio for transcription as {} ({} bytes)",
             audio_len_secs,
             payload.mime_type,
-            payload.bytes.len()
+            payload_bytes
         );
 
         let request = async {
             let mut attempt = 0u32;
             loop {
+                let attempt_number = attempt + 1;
                 let file_part = reqwest::multipart::Part::bytes(payload.bytes.clone())
                     .file_name(payload.file_name)
                     .mime_str(payload.mime_type)
@@ -441,6 +480,7 @@ impl SttProvider for CloudSttProvider {
                         .text("clientVersion", crate::desktop_client_version());
                 }
 
+                let attempt_started = tokio::time::Instant::now();
                 let resp_result = with_desktop_client_version(
                     self.client
                         .post(format!("{}/api/proxy/stt", self.api_base_url)),
@@ -450,6 +490,7 @@ impl SttProvider for CloudSttProvider {
                 .timeout(request_timeout)
                 .send()
                 .await;
+                let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
 
                 match resp_result {
                     Ok(resp) => {
@@ -473,44 +514,118 @@ impl SttProvider for CloudSttProvider {
                         if status.is_success() {
                             let text = parse_cloud_transcript(&body)?;
                             tracing::info!(
+                                provider = provider_name,
+                                attempt = attempt_number,
+                                status = status.as_u16(),
+                                payload_kind = payload.kind,
+                                payload_bytes,
+                                elapsed_ms,
                                 "Cloud STT transcription: {} chars",
                                 text.as_ref().map_or(0, String::len)
                             );
                             return Ok(text);
                         } else if let Some(error) = managed_cloud_error(status.as_u16(), &body) {
+                            tracing::warn!(
+                                provider = provider_name,
+                                attempt = attempt_number,
+                                status = status.as_u16(),
+                                payload_kind = payload.kind,
+                                payload_bytes,
+                                elapsed_ms,
+                                "Cloud STT session invalid"
+                            );
                             return Err(error);
                         } else if status.as_u16() == 403 {
-                            return Err(cloud_stt_forbidden_error(&body));
-                        } else if status.as_u16() >= 500 && attempt < 2 {
                             tracing::warn!(
-                                "Cloud STT server error {} (attempt {}/3)",
+                                provider = provider_name,
+                                attempt = attempt_number,
+                                status = status.as_u16(),
+                                payload_kind = payload.kind,
+                                payload_bytes,
+                                elapsed_ms,
+                                "Cloud STT forbidden"
+                            );
+                            return Err(cloud_stt_forbidden_error(&body));
+                        } else if is_retryable_status(status)
+                            && attempt_number < MAX_UPLOAD_ATTEMPTS
+                        {
+                            let kind = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                                "rate limited"
+                            } else {
+                                "server error"
+                            };
+                            tracing::warn!(
+                                provider = provider_name,
+                                attempt = attempt_number,
+                                status = status.as_u16(),
+                                payload_kind = payload.kind,
+                                payload_bytes,
+                                elapsed_ms,
+                                "Cloud STT {} {} (attempt {}/{})",
+                                kind,
                                 status,
-                                attempt + 1
+                                attempt_number,
+                                MAX_UPLOAD_ATTEMPTS
                             );
                             attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                1000 * 2u64.pow(attempt - 1),
-                            ))
-                            .await;
+                            tokio::time::sleep(retry_backoff(attempt)).await;
                             continue;
                         } else {
-                            tracing::error!("Cloud STT HTTP {}", status);
+                            tracing::error!(
+                                provider = provider_name,
+                                attempt = attempt_number,
+                                status = status.as_u16(),
+                                payload_kind = payload.kind,
+                                payload_bytes,
+                                elapsed_ms,
+                                "Cloud STT HTTP {}",
+                                status
+                            );
                             return Err(AppError::Api {
                                 status: status.as_u16(),
                                 body: String::new(),
                             });
                         }
                     }
-                    Err(e) if e.is_timeout() && attempt < 2 => {
-                        tracing::warn!("Cloud STT timeout (attempt {}/3)", attempt + 1);
+                    Err(e)
+                        if is_retryable_transport_error(&e)
+                            && attempt_number < MAX_UPLOAD_ATTEMPTS =>
+                    {
+                        let kind = if e.is_timeout() {
+                            "timeout"
+                        } else if e.is_connect() {
+                            "connect error"
+                        } else {
+                            "transport error"
+                        };
+                        tracing::warn!(
+                            provider = provider_name,
+                            attempt = attempt_number,
+                            status = 0u16,
+                            payload_kind = payload.kind,
+                            payload_bytes,
+                            elapsed_ms,
+                            "Cloud STT {} (attempt {}/{})",
+                            kind,
+                            attempt_number,
+                            MAX_UPLOAD_ATTEMPTS
+                        );
                         attempt += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            1000 * 2u64.pow(attempt - 1),
-                        ))
-                        .await;
+                        tokio::time::sleep(retry_backoff(attempt)).await;
                         continue;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        tracing::error!(
+                            provider = provider_name,
+                            attempt = attempt_number,
+                            status = e.status().map_or(0u16, |s| s.as_u16()),
+                            payload_kind = payload.kind,
+                            payload_bytes,
+                            elapsed_ms,
+                            "Cloud STT upload transport failed"
+                        );
+                        return Err(e.into());
+                    }
                 }
             }
         };
@@ -1187,5 +1302,458 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+    }
+
+    fn captured_subscriber(
+        logs: &CapturedLog,
+        level: tracing::Level,
+    ) -> impl tracing::Subscriber + Send + Sync {
+        let writer = logs.clone();
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(level)
+            .with_writer(move || writer.clone())
+            .finish()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cloud_retry_backoff_sleeps_exponentially() {
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(retry_backoff(1)).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+        tokio::time::sleep(retry_backoff(2)).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn cloud_429_retries_with_backoff_and_emits_structured_fields() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        let secret = "synthetic-cloud-429-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_test_upload(&mut socket).await;
+                server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status_line, body) = if attempt < 2 {
+                    (
+                        "HTTP/1.1 429 Too Many Requests",
+                        format!(r#"{{"error":"rate limited {secret}"}}"#),
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"text":"recovered-cloud-429"}"#.to_string(),
+                    )
+                };
+                let response = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut provider = CloudSttProvider::with_client(format!("http://{address}"), client);
+        provider
+            .connect(&SttConfig {
+                api_key: secret.into(),
+                managed_audio: None,
+                ..stt_config()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[0; 32]).await.unwrap();
+
+        let logs = CapturedLog::default();
+        let transcript = provider
+            .disconnect()
+            .with_subscriber(captured_subscriber(&logs, tracing::Level::INFO))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(transcript.as_deref(), Some("recovered-cloud-429"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(provider.stt_config.is_none());
+        assert!(provider.audio_buffer.is_empty());
+        assert!(provider.managed_audio_worker.is_none());
+        assert!(!provider.managed_audio_failed);
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("provider=\"Cloud\""), "{output}");
+        assert!(output.contains("attempt=1"), "{output}");
+        assert!(output.contains("attempt=2"), "{output}");
+        assert!(output.contains("attempt=3"), "{output}");
+        assert!(output.contains("status=429"), "{output}");
+        assert!(output.contains("status=200"), "{output}");
+        assert!(output.contains("payload_kind=\"wav\""), "{output}");
+        assert!(output.contains("payload_bytes=76"), "{output}");
+        assert!(output.contains("elapsed_ms="), "{output}");
+        assert!(!output.contains(secret), "{output}");
+        assert!(!output.contains("Authorization"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn cloud_429_exhausts_after_three_attempts_and_cleans_state() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        let secret = "synthetic-cloud-429-exhaust-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_test_upload(&mut socket).await;
+                server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = format!(r#"{{"error":"still limited {secret}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut provider = CloudSttProvider::with_client(format!("http://{address}"), client);
+        provider
+            .connect(&SttConfig {
+                api_key: secret.into(),
+                ..stt_config()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[0; 32]).await.unwrap();
+
+        let logs = CapturedLog::default();
+        let error = provider
+            .disconnect()
+            .with_subscriber(captured_subscriber(&logs, tracing::Level::WARN))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(matches!(error, AppError::Api { status: 429, ref body } if body.is_empty()));
+        assert!(!error.to_string().contains(secret));
+        assert!(provider.stt_config.is_none());
+        assert!(provider.audio_buffer.is_empty());
+        assert!(provider.managed_audio_worker.is_none());
+        assert!(!provider.managed_audio_failed);
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("attempt=3"), "{output}");
+        assert!(output.contains("status=429"), "{output}");
+        assert!(!output.contains(secret), "{output}");
+    }
+
+    #[tokio::test]
+    async fn cloud_transient_tcp_reset_retries_and_recovers() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        let secret = "synthetic-cloud-reset-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: accept and drop connection before sending HTTP response.
+            let (socket, _) = listener.accept().await.unwrap();
+            server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(socket);
+
+            // Attempt 2: succeed normally.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_test_upload(&mut socket).await;
+            server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = r#"{"text":"cloud-reset-recovered"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut provider = CloudSttProvider::with_client(format!("http://{address}"), client);
+        provider
+            .connect(&SttConfig {
+                api_key: secret.into(),
+                managed_audio: None,
+                ..stt_config()
+            })
+            .await
+            .unwrap();
+        provider.send_audio(&[0; 32]).await.unwrap();
+
+        let logs = CapturedLog::default();
+        let transcript = provider
+            .disconnect()
+            .with_subscriber(captured_subscriber(&logs, tracing::Level::INFO))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(transcript.as_deref(), Some("cloud-reset-recovered"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(provider.stt_config.is_none());
+        assert!(provider.audio_buffer.is_empty());
+        assert!(provider.managed_audio_worker.is_none());
+        assert!(!provider.managed_audio_failed);
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("attempt=1"), "{output}");
+        assert!(output.contains("status=0"), "{output}");
+        assert!(output.contains("attempt=2"), "{output}");
+        assert!(output.contains("status=200"), "{output}");
+        assert!(output.contains("payload_kind=\"wav\""), "{output}");
+        assert!(output.contains("elapsed_ms="), "{output}");
+        assert!(!output.contains(secret), "{output}");
+    }
+
+    #[tokio::test]
+    async fn cloud_401_and_403_fast_fail_with_quota_vs_auth_classification() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        let secret = "synthetic-cloud-auth-secret";
+        let cases = [
+            (
+                401u16,
+                format!(r#"{{"error":{{"code":"AUTH_SESSION_INVALID","message":"{secret}"}}}}"#),
+                "session_invalid",
+            ),
+            (
+                401u16,
+                format!(r#"{{"error":"unauthorized {secret}"}}"#),
+                "api_401",
+            ),
+            (
+                403u16,
+                format!(r#"{{"error":{{"code":"stt_quota_exceeded","message":"{secret}"}}}}"#),
+                "quota",
+            ),
+            (
+                403u16,
+                format!(r#"{{"error":"forbidden {secret}"}}"#),
+                "auth",
+            ),
+        ];
+
+        for (status_code, body, expected_kind) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_attempts = attempts.clone();
+
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_test_upload(&mut socket).await;
+                server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 {status_code} Denied\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut provider = CloudSttProvider::with_client(format!("http://{address}"), client);
+            provider
+                .connect(&SttConfig {
+                    api_key: secret.into(),
+                    ..stt_config()
+                })
+                .await
+                .unwrap();
+            provider.send_audio(&[0; 32]).await.unwrap();
+
+            let logs = CapturedLog::default();
+            let error = provider
+                .disconnect()
+                .with_subscriber(captured_subscriber(&logs, tracing::Level::WARN))
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(!error.to_string().contains(secret));
+            assert!(!format!("{error:?}").contains(secret));
+            match expected_kind {
+                "session_invalid" => assert!(matches!(error, AppError::CloudSessionInvalid)),
+                "api_401" => assert!(matches!(
+                    error,
+                    AppError::Api { status: 401, ref body } if body.is_empty()
+                )),
+                "quota" => assert!(matches!(
+                    error,
+                    AppError::Quota(ref msg) if msg == "Cloud STT quota exceeded"
+                )),
+                "auth" => assert!(matches!(
+                    error,
+                    AppError::Auth(ref msg) if msg == "Cloud STT access denied"
+                )),
+                _ => unreachable!(),
+            }
+            assert!(provider.stt_config.is_none());
+            assert!(provider.audio_buffer.is_empty());
+            assert!(provider.managed_audio_worker.is_none());
+            assert!(!provider.managed_audio_failed);
+
+            let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(output.contains("provider=\"Cloud\""), "{output}");
+            assert!(output.contains("attempt=1"), "{output}");
+            assert!(
+                output.contains(&format!("status={status_code}")),
+                "{output}"
+            );
+            assert!(output.contains("payload_kind=\"wav\""), "{output}");
+            assert!(output.contains("elapsed_ms="), "{output}");
+            assert!(!output.contains("attempt=2"), "{output}");
+            assert!(!output.contains(secret), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_wav_to_opus_switch_and_worker_fallback_preserve_samples_without_token_leakage() {
+        use tokio::io::AsyncWriteExt;
+        use tracing::instrument::WithSubscriber;
+
+        let secret = "synthetic-opus-fallback-secret";
+        let small_managed = super::super::managed_audio::ManagedAudioEncodingConfig {
+            preferred_wav_max_bytes: 1_000,
+            max_audio_bytes: 50_000,
+            bitrate_bits_per_second: super::super::managed_audio::MANAGED_OPUS_BITRATE,
+        };
+        let short_pcm = vec![0u8; 320 * 2]; // 640 bytes -> WAV 684 <= 1000
+        let long_pcm: Vec<u8> = (0..(320 * 4))
+            .flat_map(|i| ((i as i16).wrapping_mul(17)).to_le_bytes())
+            .collect(); // 2560 bytes -> WAV 2604 > 1000
+        let expected_opus =
+            encode_pcm_to_ogg_opus(&long_pcm, stream_serial(Some("operation-1")), small_managed)
+                .unwrap();
+        assert_eq!(expected_opus.original_samples, (long_pcm.len() / 2) as u64);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut uploaded_requests = Vec::new();
+            for answer in ["wav-ok", "opus-worker-ok", "opus-fallback-ok"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_test_upload(&mut socket).await;
+                uploaded_requests.push(request);
+                let body = format!(r#"{{"text":"{answer}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            uploaded_requests
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut provider = CloudSttProvider::with_client(format!("http://{address}"), client);
+        let config = SttConfig {
+            api_key: secret.into(),
+            managed_audio: Some(small_managed),
+            ..stt_config()
+        };
+
+        // 1. Short audio stays WAV.
+        let wav_logs = CapturedLog::default();
+        provider.connect(&config).await.unwrap();
+        provider.send_audio(&short_pcm).await.unwrap();
+        let wav_text = provider
+            .disconnect()
+            .with_subscriber(captured_subscriber(&wav_logs, tracing::Level::INFO))
+            .await
+            .unwrap();
+        assert_eq!(wav_text.as_deref(), Some("wav-ok"));
+        assert!(provider.stt_config.is_none());
+        assert!(provider.managed_audio_worker.is_none());
+        assert!(!provider.managed_audio_failed);
+        let wav_output = String::from_utf8(wav_logs.0.lock().unwrap().clone()).unwrap();
+        assert!(wav_output.contains("payload_kind=\"wav\""), "{wav_output}");
+        assert!(!wav_output.contains(secret), "{wav_output}");
+
+        // 2. Longer audio switches to Ogg/Opus via background worker.
+        let opus_logs = CapturedLog::default();
+        provider.connect(&config).await.unwrap();
+        for chunk in long_pcm.chunks(640) {
+            provider.send_audio(chunk).await.unwrap();
+        }
+        let opus_text = provider
+            .disconnect()
+            .with_subscriber(captured_subscriber(&opus_logs, tracing::Level::INFO))
+            .await
+            .unwrap();
+        assert_eq!(opus_text.as_deref(), Some("opus-worker-ok"));
+        assert!(provider.stt_config.is_none());
+        assert!(provider.managed_audio_worker.is_none());
+        assert!(!provider.managed_audio_failed);
+        let opus_output = String::from_utf8(opus_logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            opus_output.contains("payload_kind=\"ogg_opus\""),
+            "{opus_output}"
+        );
+        assert!(!opus_output.contains(secret), "{opus_output}");
+
+        // 3. Simulated worker failure (e.g. managed_audio_queue_full) falls back to stop-time
+        //    Opus encode over the full retained PCM without losing samples or leaking tokens.
+        let fallback_logs = CapturedLog::default();
+        provider.connect(&config).await.unwrap();
+        provider.send_audio(&long_pcm[..640]).await.unwrap();
+        // Simulate worker queue overflow/drop mid-stream, as send_audio does on managed_audio_queue_full.
+        provider.managed_audio_failed = true;
+        provider.managed_audio_worker.take();
+        provider.send_audio(&long_pcm[640..]).await.unwrap();
+        let fallback_text = provider
+            .disconnect()
+            .with_subscriber(captured_subscriber(&fallback_logs, tracing::Level::INFO))
+            .await
+            .unwrap();
+        assert_eq!(fallback_text.as_deref(), Some("opus-fallback-ok"));
+        assert!(provider.stt_config.is_none());
+        assert!(provider.audio_buffer.is_empty());
+        assert!(provider.managed_audio_worker.is_none());
+        assert!(!provider.managed_audio_failed);
+        let fallback_output = String::from_utf8(fallback_logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            fallback_output.contains("payload_kind=\"ogg_opus\""),
+            "{fallback_output}"
+        );
+        assert!(!fallback_output.contains(secret), "{fallback_output}");
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].windows(4).any(|w| w == b"RIFF"));
+        assert!(
+            requests[1]
+                .windows(expected_opus.bytes.len())
+                .any(|w| w == expected_opus.bytes.as_slice()),
+            "worker Opus upload did not match full sample encoding"
+        );
+        assert!(
+            requests[2]
+                .windows(expected_opus.bytes.len())
+                .any(|w| w == expected_opus.bytes.as_slice()),
+            "fallback Opus upload lost samples compared to full PCM encoding"
+        );
     }
 }
