@@ -267,11 +267,14 @@ impl SyntheticCaptureControl {
         self.status
             .heard_audio
             .store(heard_audio, std::sync::atomic::Ordering::SeqCst);
+        self.status
+            .synthetic_fresh_input
+            .store(fresh_input, std::sync::atomic::Ordering::SeqCst);
         *self
             .status
             .last_input
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = fresh_input.then(std::time::Instant::now);
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     /// Set the reported input device name.
@@ -308,6 +311,7 @@ pub(crate) struct CaptureStatus {
     state: Arc<Mutex<CaptureState>>,
     failure: Arc<Mutex<Option<String>>>,
     last_input: Arc<Mutex<Option<std::time::Instant>>>,
+    synthetic_fresh_input: Arc<std::sync::atomic::AtomicBool>,
     heard_audio: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -321,6 +325,7 @@ impl CaptureStatus {
             state: Arc::new(Mutex::new(initial_capture_state())),
             failure: Arc::new(Mutex::new(None)),
             last_input: Arc::new(Mutex::new(None)),
+            synthetic_fresh_input: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             heard_audio: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -341,6 +346,7 @@ pub(crate) struct CaptureMeter {
     volume: Arc<Mutex<f32>>,
     state: Arc<Mutex<CaptureState>>,
     last_input: Arc<Mutex<Option<std::time::Instant>>>,
+    synthetic_fresh_input: Arc<std::sync::atomic::AtomicBool>,
     heard_audio: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -349,6 +355,12 @@ impl CaptureMeter {
         self.heard_audio.load(std::sync::atomic::Ordering::SeqCst)
     }
     pub(crate) fn fresh_level(&self) -> Option<f32> {
+        if self
+            .synthetic_fresh_input
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return self.level();
+        }
         let last_input = self
             .last_input
             .lock()
@@ -423,6 +435,7 @@ impl AudioCaptureHandle {
                     state: Arc::new(Mutex::new(CaptureState::Recording)),
                     failure: Arc::new(Mutex::new(None)),
                     last_input: Arc::new(Mutex::new(Some(std::time::Instant::now()))),
+                    synthetic_fresh_input: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     heard_audio: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 },
                 synthetic_audio_tx: None,
@@ -528,6 +541,7 @@ impl AudioCaptureHandle {
             volume: self.volume.clone(),
             state: self.status.state.clone(),
             last_input: self.status.last_input.clone(),
+            synthetic_fresh_input: self.status.synthetic_fresh_input.clone(),
             heard_audio: self.status.heard_audio.clone(),
         }
     }
@@ -987,6 +1001,7 @@ mod tests {
             volume: volume.clone(),
             state: status.state.clone(),
             last_input: status.last_input.clone(),
+            synthetic_fresh_input: status.synthetic_fresh_input.clone(),
             heard_audio: status.heard_audio.clone(),
         };
         let mut detection = super::super::initial_silence::InitialSilence::default();
@@ -1156,6 +1171,7 @@ mod tests {
             state: state.clone(),
             failure: Arc::new(Mutex::new(None)),
             last_input: Arc::new(Mutex::new(None)),
+            synthetic_fresh_input: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             heard_audio: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let volume = Arc::new(Mutex::new(0.5));
@@ -1163,6 +1179,7 @@ mod tests {
             state: state.clone(),
             volume: volume.clone(),
             last_input: status.last_input.clone(),
+            synthetic_fresh_input: status.synthetic_fresh_input.clone(),
             heard_audio: status.heard_audio.clone(),
         };
         mark_capture_failed(&status, &volume, "backend failed".into());
@@ -1202,6 +1219,7 @@ mod tests {
                 state: Arc::new(Mutex::new(CaptureState::Recording)),
                 failure: Arc::new(Mutex::new(None)),
                 last_input: Arc::new(Mutex::new(Some(std::time::Instant::now()))),
+                synthetic_fresh_input: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 heard_audio: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             },
             synthetic_audio_tx: None,
@@ -1360,5 +1378,21 @@ mod tests {
             waiter.wait().await,
             Err("input device unavailable".to_string())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn synthetic_capture_meter_fresh_level_stays_deterministic_across_paused_clock() {
+        let (handle, _rx, control) = AudioCaptureHandle::synthetic_with_control(4);
+        control.mark_ready(crate::recording_deadline::CaptureReadyAt::now());
+        control.set_volume(0.0, false, true);
+        let meter = handle.meter();
+        assert_eq!(meter.fresh_level(), Some(0.0));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(meter.fresh_level(), Some(0.0));
+
+        control.set_volume(0.25, true, false);
+        assert_eq!(meter.fresh_level(), None);
+        assert!(meter.heard_audio());
     }
 }

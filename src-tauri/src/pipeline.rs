@@ -839,8 +839,10 @@ async fn cleanup_stt_provider_best_effort(
 fn store_retry_audio_with_expiry(
     retry_audio_ref: &Arc<Mutex<Option<crate::retry_audio::RetryAudio>>>,
     events: &Arc<dyn EventSink>,
-    audio: crate::retry_audio::RetryAudio,
+    session_id: u64,
+    mut audio: crate::retry_audio::RetryAudio,
 ) {
+    audio.set_session_id(session_id);
     *retry_audio_ref
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(audio);
@@ -1024,7 +1026,7 @@ pub struct PipelineHandle {
     preloaded_voice_mode: Arc<Mutex<Option<crate::voice_intent::VoiceMode>>>,
     preloaded_learning_owner: Arc<Mutex<Option<LearningOwner>>>,
     cloud_operation_id: Arc<Mutex<Option<String>>>,
-    recording_start: Arc<Mutex<Option<std::time::Instant>>>,
+    recording_start: Arc<Mutex<Option<crate::recording_deadline::CaptureReadyAt>>>,
     active_translation_operation: Arc<Mutex<Option<TranslationOperationState>>>,
     shared_client: reqwest::Client,
     retry_audio: Arc<Mutex<Option<crate::retry_audio::RetryAudio>>>,
@@ -1714,6 +1716,21 @@ impl PipelineHandle {
         self.ports.emit("pipeline:retry_available", false);
     }
 
+    fn clear_retry_audio_for_history(&self, history_id: i64) {
+        let mut retry_audio = self
+            .retry_audio
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if retry_audio
+            .as_ref()
+            .is_some_and(|audio| audio.history_id() == Some(history_id))
+        {
+            *retry_audio = None;
+            drop(retry_audio);
+            self.ports.emit("pipeline:retry_available", false);
+        }
+    }
+
     pub async fn retry_transcription(&self) -> Result<String> {
         let _guard = self.try_voice_start_guard().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
@@ -2111,8 +2128,8 @@ impl PipelineHandle {
             Err(error) => tracing::warn!("Failed to store restored take: {error}"),
         }
         if failed_take {
-            // The in-memory "retry and copy" audio belongs to the same failure.
-            self.clear_retry_audio();
+            // Only clear in-memory "retry and copy" audio when it belongs to this recovered row.
+            self.clear_retry_audio_for_history(id);
         }
         self.clear_history_retry_operation(&operation);
         self.finish_operation(&operation);
@@ -2286,7 +2303,7 @@ impl PipelineHandle {
                 .recording_start
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .map(|start| start.elapsed().as_millis() as i64),
+                .map(|start| self.ports.elapsed_since_ready(start).as_millis() as i64),
         })
     }
 
@@ -2342,12 +2359,14 @@ impl PipelineHandle {
 
     /// Capture selected text from the foreground app by simulating Ctrl+C / Cmd+C.
     /// Must be called when no hotkey modifier keys are physically held down.
-    /// Called from async context via block_in_place, so std::thread::sleep is acceptable.
-    fn capture_selected_text(
+    /// Runs blocking OS selection capture via `PipelinePorts` (`spawn_blocking` in production).
+    async fn capture_selected_text(
         &self,
         operation: &VoiceOperationToken,
     ) -> Result<crate::selection::SelectionReceipt, crate::selection::SelectionError> {
-        crate::selection::capture_selected_text_receipt(&|| !operation.is_cancelled())
+        self.ports
+            .capture_selected_text_receipt(operation.abort_flag())
+            .await
     }
 
     pub async fn start(&self) -> Result<()> {
@@ -2824,7 +2843,7 @@ impl PipelineHandle {
             *self
                 .recording_start
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(capture_ready_at.monotonic);
+                .unwrap_or_else(|e| e.into_inner()) = Some(capture_ready_at);
             *self
                 .active_translation_operation
                 .lock()
@@ -3061,6 +3080,7 @@ impl PipelineHandle {
                                                     store_retry_audio_with_expiry(
                                                         &retry_audio_ref,
                                                         &stt_events,
+                                                        stt_control.id,
                                                         audio,
                                                     );
                                                 }
@@ -3153,6 +3173,7 @@ impl PipelineHandle {
                                                         store_retry_audio_with_expiry(
                                                             &retry_audio_ref,
                                                             &stt_events,
+                                                            stt_control.id,
                                                             audio,
                                                         );
                                                     }
@@ -3258,6 +3279,7 @@ impl PipelineHandle {
                                             store_retry_audio_with_expiry(
                                                 &retry_audio_ref,
                                                 &stt_events,
+                                                stt_control.id,
                                                 audio,
                                             );
                                         }
@@ -3299,6 +3321,7 @@ impl PipelineHandle {
                                             store_retry_audio_with_expiry(
                                                 &retry_audio_ref,
                                                 &stt_events,
+                                                stt_control.id,
                                                 audio,
                                             );
                                         }
@@ -3353,7 +3376,8 @@ impl PipelineHandle {
                         break;
                     }
                 }
-                if let Some(audio) = provider.take_retry_audio() {
+                if let Some(mut audio) = provider.take_retry_audio() {
+                    audio.set_session_id(stt_control.id);
                     let mut stored = false;
                     operations_for_retry.update_if_active(&operation_for_retry, || {
                         if should_finalize_stt_task(
@@ -3604,13 +3628,13 @@ impl PipelineHandle {
             .as_mut()
             .map(TranslationOperationState::finalize);
 
-        let stop_start = std::time::Instant::now();
+        let stop_start = tokio::time::Instant::now();
         let failed_recording_duration_ms = self
             .recording_start
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .map(|start| start.elapsed().as_millis() as i64);
+            .map(|start| self.ports.elapsed_since_ready(*start).as_millis() as i64);
 
         // Capture selected text now — hotkey is released so Ctrl+C won't conflict.
         // Small delay to ensure hotkey modifiers are fully released (especially in toggle mode).
@@ -3649,7 +3673,7 @@ impl PipelineHandle {
                 SELECTED_TEXT_CAPTURE_DELAY_MS,
             ))
             .await;
-            tokio::task::block_in_place(|| self.capture_selected_text(&operation))
+            self.capture_selected_text(&operation).await
         } else {
             Ok(crate::selection::SelectionReceipt {
                 text: None,
@@ -3960,7 +3984,7 @@ impl PipelineHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-            .map(|start| start.elapsed().as_millis() as i64);
+            .map(|start| self.ports.elapsed_since_ready(start).as_millis() as i64);
 
         tracing::info!(
             "[Pipeline Timing] Total stop(): {}ms (STT: {}ms, LLM: {}ms, Output+Save: {}ms)",
@@ -4604,18 +4628,16 @@ impl PipelineHandle {
                 let selected_text_available = if voice_intent.placement
                     == crate::voice_intent::VoiceOutputPlacement::ReplaceSelection
                 {
-                    selected_text_for_execution
-                        .as_deref()
-                        .is_some_and(|original| {
-                            tokio::task::block_in_place(|| {
-                                crate::selection::capture_selected_text_if_active(&|| {
-                                    !operation.is_cancelled()
-                                })
-                            })
+                    if let Some(original) = selected_text_for_execution.as_deref() {
+                        self.ports
+                            .capture_selected_text_if_active(operation.abort_flag())
+                            .await
                             .ok()
                             .flatten()
                             .is_some_and(|current| current.trim() == original.trim())
-                        })
+                    } else {
+                        false
+                    }
                 } else {
                     selected_text_has_content(selected_text_for_execution.as_deref())
                 };
@@ -4895,6 +4917,8 @@ impl PipelineHandle {
         audio: Option<Vec<u8>>,
         output: HistoryOutputMetadata,
     ) {
+        let is_recognition_failed =
+            output.status.as_deref() == Some(storage::HISTORY_STATUS_RECOGNITION_FAILED);
         let event = take_recovery_event(output.status.as_deref(), voice_mode, &config.stt_provider);
         let id = self
             .save_recording_only_history(
@@ -4906,6 +4930,19 @@ impl PipelineHandle {
                 output,
             )
             .await;
+        if is_recognition_failed {
+            if let (Some(history_id), Some(session_id)) = (id, recovery.session_id) {
+                let mut retry_audio = self
+                    .retry_audio
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(audio) = retry_audio.as_mut() {
+                    if audio.session_id() == Some(session_id) {
+                        audio.set_history_id(history_id);
+                    }
+                }
+            }
+        }
         if let (Some(event), Some(history_id)) = (event, id) {
             self.ports.emit(
                 event,

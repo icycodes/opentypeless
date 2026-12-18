@@ -170,6 +170,28 @@ pub trait PipelinePorts: Send + Sync {
     fn elapsed_since_ready(&self, ready_at: CaptureReadyAt) -> Duration {
         ready_at.monotonic.elapsed()
     }
+
+    /// Capture selected text with clipboard restoration receipt.
+    /// Production implementations run blocking OS selection capture on `spawn_blocking`;
+    /// headless simulations default to no selection without touching the host clipboard.
+    async fn capture_selected_text_receipt(
+        &self,
+        _abort_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<crate::selection::SelectionReceipt, crate::selection::SelectionError>
+    {
+        Ok(crate::selection::SelectionReceipt {
+            text: None,
+            restoration_error: None,
+        })
+    }
+
+    /// Re-verify whether the foreground selection is still active (used by `ReplaceSelection`).
+    async fn capture_selected_text_if_active(
+        &self,
+        _abort_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<Option<String>, crate::selection::SelectionError> {
+        Ok(None)
+    }
 }
 
 struct TauriEventSink {
@@ -403,5 +425,32 @@ impl PipelinePorts for TauriPipelinePorts {
             }
         }
         crate::refresh_tray(&self.app_handle);
+    }
+
+    async fn capture_selected_text_receipt(
+        &self,
+        abort_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<crate::selection::SelectionReceipt, crate::selection::SelectionError>
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::selection::capture_selected_text_receipt(&|| {
+                !abort_flag.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        })
+        .await
+        .map_err(|_| crate::selection::SelectionError::ReadFailed)?
+    }
+
+    async fn capture_selected_text_if_active(
+        &self,
+        abort_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<Option<String>, crate::selection::SelectionError> {
+        tokio::task::spawn_blocking(move || {
+            crate::selection::capture_selected_text_if_active(&|| {
+                !abort_flag.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        })
+        .await
+        .map_err(|_| crate::selection::SelectionError::ReadFailed)?
     }
 }

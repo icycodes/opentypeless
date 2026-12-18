@@ -1,5 +1,6 @@
 use crate::stt::{whisper_compat::WhisperCompatConfig, SttConfig};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const MAX_RETRY_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(600);
@@ -35,6 +36,8 @@ pub struct RetryAudio {
     pub pcm: Vec<u8>,
     kind: RetryProviderKind,
     captured_at: Instant,
+    session_id: Option<u64>,
+    history_id: Option<i64>,
 }
 
 impl RetryAudio {
@@ -50,6 +53,8 @@ impl RetryAudio {
             pcm,
             kind,
             captured_at: Instant::now(),
+            session_id: None,
+            history_id: None,
         })
     }
 
@@ -71,11 +76,29 @@ impl RetryAudio {
             pcm,
             kind: RetryProviderKind::Cloud { api_base_url },
             captured_at: Instant::now(),
+            session_id: None,
+            history_id: None,
         })
     }
 
     pub fn kind(&self) -> &RetryProviderKind {
         &self.kind
+    }
+
+    pub fn session_id(&self) -> Option<u64> {
+        self.session_id
+    }
+
+    pub fn set_session_id(&mut self, session_id: u64) {
+        self.session_id = Some(session_id);
+    }
+
+    pub fn history_id(&self) -> Option<i64> {
+        self.history_id
+    }
+
+    pub fn set_history_id(&mut self, history_id: i64) {
+        self.history_id = Some(history_id);
     }
 
     pub fn is_expired(&self) -> bool {
@@ -235,5 +258,26 @@ mod tests {
             vec![0; MAX_RETRY_AUDIO_BYTES + 1],
         )
         .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_audio_expires_deterministically_on_paused_tokio_clock() {
+        let retry = RetryAudio::new(provider(), SttConfig::default(), vec![1, 2, 3, 4]).unwrap();
+        assert!(!retry.is_expired());
+        tokio::time::advance(RETENTION - Duration::from_secs(1)).await;
+        assert!(!retry.is_expired());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(retry.is_expired());
+    }
+
+    #[test]
+    fn retry_audio_tracks_session_and_history_ownership() {
+        let mut retry = RetryAudio::new(provider(), SttConfig::default(), vec![1, 2]).unwrap();
+        assert_eq!(retry.session_id(), None);
+        assert_eq!(retry.history_id(), None);
+        retry.set_session_id(42);
+        retry.set_history_id(99);
+        assert_eq!(retry.session_id(), Some(42));
+        assert_eq!(retry.history_id(), Some(99));
     }
 }

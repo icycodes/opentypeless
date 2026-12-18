@@ -2070,3 +2070,173 @@ async fn recover_unfinished_take_remains_cancellable_after_recognition_and_allow
     .await;
     sim.assert_final_invariants().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn recovering_older_failed_take_preserves_newer_sessions_retry_audio() {
+    let mut sim = SimHarness::new(1901);
+
+    // Session 1: disconnect failure -> saves recognition_failed row 1 + RetryAudio(session 1).
+    let s1_chunk = SimHarness::synthetic_pcm_chunk(11);
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Error("session 1 disconnect error".to_string()),
+        retain_retry_audio_on_failure: true,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start session 1");
+    if let Some(ctrl) = sim.ports.audio.active_control() {
+        assert!(ctrl.send_chunk(s1_chunk.clone()).await);
+    }
+    sim.settle(30).await;
+    sim.pipeline.stop().await.expect("stop session 1");
+    sim.settle(30).await;
+    sim.wait_for_idle().await;
+    assert!(sim.pipeline.has_retry_audio());
+
+    // Session 2: disconnect failure -> saves recognition_failed row 2 + replaces RetryAudio(session 2).
+    let s2_chunk = SimHarness::synthetic_pcm_chunk(22);
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Error("session 2 disconnect error".to_string()),
+        retain_retry_audio_on_failure: true,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start session 2");
+    if let Some(ctrl) = sim.ports.audio.active_control() {
+        assert!(ctrl.send_chunk(s2_chunk.clone()).await);
+    }
+    sim.settle(30).await;
+    sim.pipeline.stop().await.expect("stop session 2");
+    sim.settle(30).await;
+    sim.wait_for_idle().await;
+    assert!(sim.pipeline.has_retry_audio());
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 2);
+    let row2_id = rows[0].id;
+    let row1_id = rows[1].id;
+
+    // Recovering OLDER row 1 must NOT wipe Session 2's in-memory RetryAudio!
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("recovered row 1".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline
+        .recover_unfinished_take(row1_id)
+        .await
+        .expect("recover older row 1");
+    assert!(
+        sim.pipeline.has_retry_audio(),
+        "recovering older recognition_failed row must not wipe newer session's RetryAudio"
+    );
+
+    // Replaying retry_transcription must still replay Session 2's PCM, not fail or replay Session 1.
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Error("keep retry audio for row 2 check".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    let _ = sim.pipeline.retry_transcription().await;
+    assert_eq!(sim.ports.stt.last_retry_pcm(), s2_chunk);
+    assert!(sim.pipeline.has_retry_audio());
+
+    // Recovering row 2 (which DOES own the current RetryAudio) clears it cleanly.
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("recovered row 2".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline
+        .recover_unfinished_take(row2_id)
+        .await
+        .expect("recover owning row 2");
+    assert!(
+        !sim.pipeline.has_retry_audio(),
+        "recovering the owning recognition_failed row must clear its RetryAudio"
+    );
+
+    sim.record_step("scoped_retry_audio_recovery", PipelineState::Idle)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_audio_auto_expires_after_600s_virtual_time_and_records_virtual_duration() {
+    let mut sim = SimHarness::new(1902);
+
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Error("disconnect failure for expiry".to_string()),
+        retain_retry_audio_on_failure: true,
+        ..ScriptedSttBehavior::default()
+    });
+
+    sim.pipeline.start().await.expect("start recording");
+    sim.push_chunks_and_settle(2, 19).await;
+    // Advance virtual clock by 3.5 seconds while recording.
+    tokio::time::advance(Duration::from_millis(3500)).await;
+    sim.pipeline.stop().await.expect("stop recording");
+    sim.settle(30).await;
+    sim.wait_for_idle().await;
+
+    assert!(sim.pipeline.has_retry_audio());
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 1);
+    let duration_ms = rows[0].duration_ms.expect("virtual duration_ms recorded");
+    assert!(
+        duration_ms >= 3500,
+        "expected virtual recording duration_ms >= 3500ms, got {duration_ms}ms"
+    );
+
+    // Advance virtual time to 599s — RetryAudio must still be retained.
+    let _ = sim.ports.events.drain_events();
+    tokio::time::advance(Duration::from_secs(598)).await;
+    sim.settle(0).await;
+    assert!(sim.pipeline.has_retry_audio());
+
+    // Advance past the 600s expiry timer — RetryAudio must auto-expire deterministically!
+    tokio::time::advance(Duration::from_secs(5)).await;
+    sim.settle(0).await;
+    assert!(
+        !sim.pipeline.has_retry_audio(),
+        "RetryAudio must auto-expire after 600s of virtual time"
+    );
+    let events = sim.ports.events.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|(name, payload)| name == "pipeline:retry_available"
+                && payload == &serde_json::json!(false)),
+        "expected pipeline:retry_available(false) on expiry; events={events:?}"
+    );
+
+    sim.record_step("retry_audio_virtual_expiry", PipelineState::Idle)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn selected_text_enabled_completes_on_current_thread_runtime_without_panic() {
+    let mut sim = SimHarness::new(1903);
+    sim.ports.config.lock().unwrap().selected_text_enabled = true;
+
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("selected text safe".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+
+    sim.pipeline.start().await.expect("start recording");
+    sim.push_chunks_and_settle(2, 33).await;
+    sim.pipeline
+        .stop()
+        .await
+        .expect("stop with selected_text_enabled on current_thread runtime must not panic");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].raw_text, "selected text safe");
+    sim.record_step("selected_text_current_thread", PipelineState::Idle)
+        .await;
+    sim.assert_final_invariants().await;
+}
