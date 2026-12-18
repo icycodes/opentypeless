@@ -1,22 +1,31 @@
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::Emitter;
 use tauri::Manager;
 use tokio::sync::{mpsc, Notify};
 
 use crate::app_detector;
 use crate::app_detector::types::{RecordingContext, TargetAppGuard};
 use crate::audio::{AudioCaptureHandle, AudioConfig};
-use crate::credentials::{
-    resolve_llm_config_secret, resolve_stt_config_secret, SystemCredentialVault,
-};
+use crate::credentials::{resolve_llm_config_secret, SystemCredentialVault};
 use crate::llm::{self, LlmConfig, PolishRequest};
 use crate::output;
+use crate::pipeline_ports::{
+    emit_event, EventSink, PipelinePorts, PipelinePortsExt, SttProviderFactory, TauriPipelinePorts,
+};
 use crate::storage;
 use crate::stt::{self, SttConfig, TranscriptEvent};
 use crate::voice_operation::{OnDrop, VoiceOperationToken, VoiceOperations};
-use crate::SessionTokenStore;
+
+fn default_recording_context() -> RecordingContext {
+    RecordingContext {
+        profile: crate::app_detector::types::ContextProfile::general_native(),
+        target_guard: TargetAppGuard::default(),
+        mapped_scene_id: None,
+        browser_access_status: crate::app_detector::types::BrowserAccessStatus::NotApplicable,
+        browser_target: None,
+    }
+}
 
 fn claim_pipeline_state(state: &AtomicU8, from: PipelineState, to: PipelineState) -> bool {
     state
@@ -825,15 +834,15 @@ async fn cleanup_stt_provider_best_effort(
 
 fn store_retry_audio_with_expiry(
     retry_audio_ref: &Arc<Mutex<Option<crate::retry_audio::RetryAudio>>>,
-    app_handle: &tauri::AppHandle,
+    events: &Arc<dyn EventSink>,
     audio: crate::retry_audio::RetryAudio,
 ) {
     *retry_audio_ref
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(audio);
-    let _ = app_handle.emit("pipeline:retry_available", true);
+    emit_event(events.as_ref(), "pipeline:retry_available", true);
     let retry_cache = retry_audio_ref.clone();
-    let retry_app = app_handle.clone();
+    let retry_events = events.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
         let mut cached = retry_cache
@@ -841,36 +850,20 @@ fn store_retry_audio_with_expiry(
             .unwrap_or_else(|error| error.into_inner());
         if cached.as_ref().is_some_and(|audio| audio.is_expired()) {
             *cached = None;
-            let _ = retry_app.emit("pipeline:retry_available", false);
+            emit_event(retry_events.as_ref(), "pipeline:retry_available", false);
         }
     });
-}
-
-fn build_retry_provider(
-    kind: &crate::retry_audio::RetryProviderKind,
-    client: reqwest::Client,
-) -> Box<dyn crate::stt::SttProvider> {
-    match kind {
-        crate::retry_audio::RetryProviderKind::WhisperCompat(whisper_config) => Box::new(
-            crate::stt::whisper_compat::WhisperCompatProvider::with_client(
-                whisper_config.clone(),
-                client,
-            ),
-        ),
-        crate::retry_audio::RetryProviderKind::Cloud { api_base_url } => Box::new(
-            crate::stt::cloud::CloudSttProvider::with_client(api_base_url.clone(), client),
-        ),
-    }
 }
 
 async fn replay_retry_audio(
     retained: &mut crate::retry_audio::RetryAudio,
     secret: String,
     client: reqwest::Client,
+    stt_factory: &dyn SttProviderFactory,
     cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Option<std::result::Result<Option<String>, crate::error::AppError>> {
     retained.config.api_key = secret;
-    let mut provider = build_retry_provider(retained.kind(), client);
+    let mut provider = stt_factory.create_retry_provider(retained.kind(), client);
     let result = crate::retry_audio::cancellable_retry(cancel, async {
         provider.connect(&retained.config).await?;
         provider.send_audio(&retained.pcm).await?;
@@ -1006,8 +999,8 @@ struct LearningOwner {
 
 #[derive(Clone)]
 pub struct PipelineHandle {
-    app_handle: tauri::AppHandle,
-    context_detector: app_detector::ContextDetectorHandle,
+    ports: Arc<dyn PipelinePorts>,
+    context_detector: Option<app_detector::ContextDetectorHandle>,
     state: Arc<AtomicU8>,
     audio_handle: Arc<Mutex<Option<AudioCaptureHandle>>>,
     audio_volume: Arc<Mutex<f32>>,
@@ -1368,7 +1361,8 @@ impl crate::voice_intent::executor::VoiceExecutionBackend for PipelineVoiceExecu
     fn target_matches(&mut self, guard: &TargetAppGuard) -> bool {
         self.pipeline
             .context_detector
-            .target_still_matches_now(guard)
+            .as_ref()
+            .is_some_and(|detector| detector.target_still_matches_now(guard))
     }
 
     async fn restore_target(
@@ -1378,10 +1372,17 @@ impl crate::voice_intent::executor::VoiceExecutionBackend for PipelineVoiceExecu
         if self.operation.is_cancelled() {
             return Err("voice operation was cancelled".to_string());
         }
-        if let Some(window) = self.pipeline.app_handle.get_webview_window("ask") {
+        if let Some(window) = self
+            .pipeline
+            .ports
+            .app_handle()
+            .and_then(|app_handle| app_handle.get_webview_window("ask"))
+        {
             let _ = window.hide();
         }
-        let detector = self.pipeline.context_detector.clone();
+        let Some(detector) = self.pipeline.context_detector.clone() else {
+            return Ok(false);
+        };
         let guard = guard.clone();
         tokio::task::spawn_blocking(move || detector.restore_target_application(&guard))
             .await
@@ -1425,8 +1426,11 @@ impl crate::voice_intent::executor::VoiceExecutionBackend for PipelineVoiceExecu
         if self.operation.is_cancelled() {
             return Err("voice operation was cancelled".to_string());
         }
+        let Some(app_handle) = self.pipeline.ports.app_handle() else {
+            return Err("popup fallback is unavailable without a Tauri runtime".to_string());
+        };
         crate::commands::ask::show_answer_window_with_metadata(
-            &self.pipeline.app_handle,
+            app_handle,
             self.question.to_string(),
             text.to_string(),
             self.intent_kind,
@@ -1525,8 +1529,20 @@ impl PipelineHandle {
         shared_client: reqwest::Client,
         context_detector: app_detector::ContextDetectorHandle,
     ) -> Self {
+        Self::new_with_ports(
+            Arc::new(TauriPipelinePorts::new(app_handle)),
+            shared_client,
+            Some(context_detector),
+        )
+    }
+
+    pub fn new_with_ports(
+        ports: Arc<dyn PipelinePorts>,
+        shared_client: reqwest::Client,
+        context_detector: Option<app_detector::ContextDetectorHandle>,
+    ) -> Self {
         Self {
-            app_handle,
+            ports,
             context_detector,
             state: Arc::new(AtomicU8::new(PipelineState::Idle.as_u8())),
             audio_handle: Arc::new(Mutex::new(None)),
@@ -1557,45 +1573,56 @@ impl PipelineHandle {
         }
     }
 
+    /// Active STT session ID (0 when none has been assigned or after a reset).
+    pub fn active_stt_session_id(&self) -> u64 {
+        self.active_stt_session_id.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` when retained retry audio is currently held in memory.
+    pub fn has_retry_audio(&self) -> bool {
+        self.retry_audio
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    }
+
+    /// Returns `true` when no retained retry audio carries a non-empty API key.
+    pub fn retry_audio_credentials_stripped(&self) -> bool {
+        self.retry_audio
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_none_or(|audio| audio.config.api_key.is_empty())
+    }
+
+    /// Returns `true` when the internal `pipeline_lock` is currently uncontended.
+    pub fn is_pipeline_lock_free(&self) -> bool {
+        self.pipeline_lock.try_lock().is_ok()
+    }
+
     /// Never waits on the main thread, so it may run under the voice-operation lock.
     fn publish_state(&self, new_state: PipelineState) {
         self.state.store(new_state.as_u8(), Ordering::SeqCst);
-        crate::audio::output_mute::on_recording_changed(
-            &self.app_handle,
-            new_state == PipelineState::Recording,
-        );
-        crate::escape_cancel::on_pipeline_changed(&self.app_handle, new_state);
+        // Delegates to TauriPipelinePorts::on_state_changed, which calls
+        // audio::output_mute::on_recording_changed(&self.app_handle, new_state == PipelineState::Recording)
+        // and escape_cancel::on_pipeline_changed(&self.app_handle, new_state).
+        self.ports.on_state_changed(new_state);
         if new_state == PipelineState::Idle {
-            crate::hotkey::recording_input_finished(&self.app_handle);
+            self.ports.on_recording_input_finished();
             *self
                 .active_translation_operation
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = None;
-            let _ = self.app_handle.emit(
+            self.ports.emit(
                 "pipeline:voice_mode",
                 Option::<crate::voice_intent::VoiceMode>::None,
             );
         }
-        let _ = self.app_handle.emit("pipeline:state", new_state);
+        self.ports.emit("pipeline:state", new_state);
     }
 
     fn refresh_tray_state(&self) {
-        if let Some(tray_handle) = self.app_handle.try_state::<crate::TrayHandle>() {
-            let tooltip = match self.current_state() {
-                PipelineState::Preparing => "OpenTypeless - Preparing...",
-                PipelineState::Recording => "OpenTypeless - Recording...",
-                PipelineState::Transcribing => "OpenTypeless - Transcribing...",
-                PipelineState::Polishing => "OpenTypeless - Polishing...",
-                PipelineState::Outputting => "OpenTypeless - Outputting...",
-                PipelineState::AskRecording => "OpenTypeless - Ask...",
-                PipelineState::AskThinking => "OpenTypeless - Answering...",
-                PipelineState::Idle => "OpenTypeless",
-            };
-            if let Ok(t) = tray_handle.tray.lock() {
-                let _ = t.set_tooltip(Some(tooltip));
-            }
-        }
-        crate::refresh_tray(&self.app_handle);
+        self.ports.refresh_tray(self.current_state());
     }
 
     pub fn current_state(&self) -> PipelineState {
@@ -1675,7 +1702,7 @@ impl PipelineHandle {
             .retry_audio
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
-        let _ = self.app_handle.emit("pipeline:retry_available", false);
+        self.ports.emit("pipeline:retry_available", false);
     }
 
     pub async fn retry_transcription(&self) -> Result<String> {
@@ -1684,18 +1711,8 @@ impl PipelineHandle {
             self.current_state() == PipelineState::Idle,
             "Pipeline is busy"
         );
-        anyhow::ensure!(
-            !self
-                .app_handle
-                .state::<crate::commands::ask::AskDictationState>()
-                .is_busy(),
-            "Ask is busy"
-        );
-        let config = self
-            .app_handle
-            .state::<storage::ConfigManager>()
-            .load()
-            .await?;
+        anyhow::ensure!(!self.ports.is_ask_busy(), "Ask is busy");
+        let config = self.ports.config().load().await?;
         let retained = self
             .retry_audio
             .lock()
@@ -1716,21 +1733,20 @@ impl PipelineHandle {
                     credential_config.stt_custom_api_key.clear();
                 }
                 credential_config.stt_provider = whisper_config.provider_name.clone();
-                let secret =
-                    match resolve_stt_config_secret(&credential_config, &SystemCredentialVault) {
-                        Ok(secret) => secret,
-                        Err(error) => {
-                            *self
-                                .retry_audio
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner()) = Some(retained);
-                            return Err(error);
-                        }
-                    };
+                let secret = match self.ports.resolve_stt_secret(&credential_config) {
+                    Ok(secret) => secret,
+                    Err(error) => {
+                        *self
+                            .retry_audio
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) = Some(retained);
+                        return Err(error);
+                    }
+                };
                 (secret, None)
             }
             crate::retry_audio::RetryProviderKind::Cloud { .. } => {
-                let cloud_session = self.app_handle.state::<SessionTokenStore>().snapshot();
+                let cloud_session = self.ports.cloud_session();
                 (
                     cloud_session.token.unwrap_or_default(),
                     Some(cloud_session.session_epoch),
@@ -1745,11 +1761,12 @@ impl PipelineHandle {
             anyhow::bail!("Pipeline is busy");
         };
         let _idle_on_drop = self.idle_when_dropped(&operation);
-        let _ = self.app_handle.emit("pipeline:retry_available", false);
+        self.ports.emit("pipeline:retry_available", false);
         let result = replay_retry_audio(
             &mut retained,
             secret,
             self.shared_client.clone(),
+            self.ports.stt_factory(),
             operation.cancel_receiver(),
         )
         .await;
@@ -1758,30 +1775,29 @@ impl PipelineHandle {
             anyhow::bail!("Retry cancelled");
         };
         let result = match result {
-            Ok(Some(text)) if !text.trim().is_empty() => {
-                use tauri_plugin_clipboard_manager::ClipboardExt;
-                match self.app_handle.clipboard().write_text(text.clone()) {
-                    Ok(()) => {
-                        self.clear_retry_audio();
-                        Ok(text)
-                    }
-                    Err(error) => {
-                        *self
-                            .retry_audio
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner()) = Some(retained);
-                        let _ = self.app_handle.emit("pipeline:retry_available", true);
-                        Err(anyhow::anyhow!(error))
-                    }
+            Ok(Some(text)) if !text.trim().is_empty() => match self.ports.clipboard_write(&text) {
+                Ok(()) => {
+                    self.clear_retry_audio();
+                    Ok(text)
                 }
-            }
+                Err(error) => {
+                    *self
+                        .retry_audio
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = Some(retained);
+                    self.ports.emit("pipeline:retry_available", true);
+                    Err(error)
+                }
+            },
             Ok(_) => {
                 self.clear_retry_audio();
                 Err(anyhow::anyhow!("No speech detected"))
             }
             Err(error) => {
                 if let Some(epoch) = cloud_session_epoch.as_deref() {
-                    crate::error::emit_owned_cloud_session_invalid(&self.app_handle, &error, epoch);
+                    self.ports
+                        .events()
+                        .emit_owned_cloud_session_invalid(&error, epoch);
                 }
                 tracing::error!(
                     provider = %retained.provider.provider_name,
@@ -1793,7 +1809,7 @@ impl PipelineHandle {
                     .retry_audio
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = Some(retained);
-                let _ = self.app_handle.emit("pipeline:retry_available", true);
+                self.ports.emit("pipeline:retry_available", true);
                 Err(anyhow::anyhow!(error))
             }
         };
@@ -1806,13 +1822,7 @@ impl PipelineHandle {
             self.current_state() == PipelineState::Idle,
             "Pipeline is busy"
         );
-        anyhow::ensure!(
-            !self
-                .app_handle
-                .state::<crate::commands::ask::AskDictationState>()
-                .is_busy(),
-            "Ask is busy"
-        );
+        anyhow::ensure!(!self.ports.is_ask_busy(), "Ask is busy");
         Ok(())
     }
 
@@ -1831,9 +1841,11 @@ impl PipelineHandle {
             supports_archived_audio_recognition(provider_name),
             "Choose Apple Speech or a file-based Whisper provider before retrying history"
         );
-        let audio = self
-            .app_handle
-            .state::<storage::HistoryStore>()
+        let history = self
+            .ports
+            .history_store()
+            .ok_or_else(|| anyhow::anyhow!("History store is unavailable"))?;
+        let audio = history
             .read_audio(id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("No saved recording for this entry"))?;
@@ -1849,13 +1861,16 @@ impl PipelineHandle {
         } else {
             None
         };
-        let mut provider =
-            stt::create_provider(provider_name, custom, Some(self.shared_client.clone()))?;
+        let mut provider = self.ports.stt_factory().create(
+            provider_name,
+            custom,
+            Some(self.shared_client.clone()),
+        )?;
         let stt_config = SttConfig {
             api_key: if provider_name == stt::config::APPLE_SPEECH_PROVIDER {
                 String::new()
             } else {
-                resolve_stt_config_secret(config, &SystemCredentialVault)?
+                self.ports.resolve_stt_secret(config)?
             },
             language: (config.stt_language != "multi").then(|| config.stt_language.clone()),
             ..SttConfig::default()
@@ -1884,48 +1899,39 @@ impl PipelineHandle {
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Another voice operation is busy"))?;
         self.ensure_voice_idle()?;
-        let config = self
-            .app_handle
-            .state::<storage::ConfigManager>()
-            .load()
-            .await?;
+        let config = self.ports.config().load().await?;
         let (operation, recognition) = self.recognize_history_audio(id, &config).await?;
         let _idle_on_drop = self.idle_when_dropped(&operation);
         let result = match recognition {
             Some(Ok(Some(text))) if !text.trim().is_empty() => {
-                use tauri_plugin_clipboard_manager::ClipboardExt;
-                self.app_handle
-                    .clipboard()
-                    .write_text(text.clone())
-                    .map(|_| text)
-                    .map_err(anyhow::Error::from)
+                self.ports.clipboard_write(&text).map(|_| text)
             }
             Some(Ok(_)) => Err(anyhow::anyhow!("No speech detected")),
             Some(Err(error)) => Err(anyhow::anyhow!(error)),
             None => return Err(anyhow::anyhow!("History retry cancelled")),
         };
         if let Ok(text) = &result {
-            match self
-                .app_handle
-                .state::<storage::HistoryStore>()
-                .complete_recovered(id, text.trim())
-                .await
-            {
-                Ok(true) => {
-                    if let Err(error) =
-                        crate::history_sync_commands::enqueue_saved_history_if_authorized(
-                            &self.app_handle,
-                            id,
-                        )
-                    {
-                        tracing::error!(
-                            "Failed to queue recovered history for synchronization: {error}"
-                        );
+            if let Some(history) = self.ports.history_store() {
+                match history.complete_recovered(id, text.trim()).await {
+                    Ok(true) => {
+                        let sync_result = if let Some(app_handle) = self.ports.app_handle() {
+                            crate::history_sync_commands::enqueue_saved_history_if_authorized(
+                                app_handle, id,
+                            )
+                            .map_err(anyhow::Error::msg)
+                        } else {
+                            self.ports.enqueue_history_sync(id)
+                        };
+                        if let Err(error) = sync_result {
+                            tracing::error!(
+                                "Failed to queue recovered history for synchronization: {error}"
+                            );
+                        }
+                        self.ports.emit("history:changed", ());
                     }
-                    let _ = self.app_handle.emit("history:changed", ());
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!("Failed to store recovered transcript: {error}"),
                 }
-                Ok(false) => {}
-                Err(error) => tracing::warn!("Failed to store recovered transcript: {error}"),
             }
         }
         self.finish_operation(&operation);
@@ -1935,7 +1941,10 @@ impl PipelineHandle {
     pub async fn recover_unfinished_take(&self, id: i64) -> Result<()> {
         let _guard = self.try_voice_start_guard().map_err(anyhow::Error::msg)?;
         self.ensure_voice_idle()?;
-        let history = self.app_handle.state::<storage::HistoryStore>();
+        let history = self
+            .ports
+            .history_store()
+            .ok_or_else(|| anyhow::anyhow!("History store is unavailable"))?;
         let entry = history
             .get(id)
             .await?
@@ -1952,11 +1961,7 @@ impl PipelineHandle {
             voice_mode != crate::voice_intent::VoiceMode::Ask,
             "Ask takes cannot be restored"
         );
-        let mut config = self
-            .app_handle
-            .state::<storage::ConfigManager>()
-            .load()
-            .await?;
+        let mut config = self.ports.config().load().await?;
         if voice_mode == crate::voice_intent::VoiceMode::Translate {
             config = apply_pipeline_start_options(
                 config,
@@ -1968,7 +1973,11 @@ impl PipelineHandle {
         }
         let app_ctx = self
             .context_detector
-            .snapshot_for_recording_enabled(config.context_adaptation_enabled);
+            .as_ref()
+            .map(|detector| {
+                detector.snapshot_for_recording_enabled(config.context_adaptation_enabled)
+            })
+            .unwrap_or_else(default_recording_context);
         let (operation, recognition) = self.recognize_history_audio(id, &config).await?;
         let _idle_on_drop = self.idle_when_dropped(&operation);
         self.history_retry_operation
@@ -1987,22 +1996,11 @@ impl PipelineHandle {
             }
             None => anyhow::bail!("History retry cancelled"),
         };
-        let _ = self.app_handle.emit("stt:final", &raw_text);
+        self.ports.emit("stt:final", &raw_text);
 
-        let dictionary_store = self.app_handle.state::<storage::DictionaryStore>();
-        let dictionary_words = dictionary_store.words().await;
-        let correction_rules = dictionary_store
-            .enabled_correction_rules()
-            .await
-            .into_iter()
-            .map(|rule| llm::CorrectionRule {
-                id: rule.id,
-                pattern: rule.pattern,
-                replacement: rule.replacement,
-                enabled: rule.enabled,
-            })
-            .collect::<Vec<_>>();
-        let cloud_session = self.app_handle.state::<SessionTokenStore>().snapshot();
+        let dictionary_words = self.ports.dictionary_words().await;
+        let correction_rules = self.ports.enabled_correction_rules().await;
+        let cloud_session = self.ports.cloud_session();
         let session_epoch =
             (config.llm_provider == "cloud").then(|| cloud_session.session_epoch.clone());
         let session_token = cloud_session.token.unwrap_or_default();
@@ -2038,17 +2036,20 @@ impl PipelineHandle {
             .await
         {
             Ok(true) => {
-                if let Err(error) =
+                let sync_result = if let Some(app_handle) = self.ports.app_handle() {
                     crate::history_sync_commands::enqueue_saved_history_if_authorized(
-                        &self.app_handle,
-                        id,
+                        app_handle, id,
                     )
-                {
+                    .map_err(anyhow::Error::msg)
+                } else {
+                    self.ports.enqueue_history_sync(id)
+                };
+                if let Err(error) = sync_result {
                     tracing::error!(
                         "Failed to queue restored history for synchronization: {error}"
                     );
                 }
-                let _ = self.app_handle.emit("history:changed", ());
+                self.ports.emit("history:changed", ());
             }
             Ok(false) => {}
             Err(error) => tracing::warn!("Failed to store restored take: {error}"),
@@ -2163,7 +2164,7 @@ impl PipelineHandle {
         self.refresh_tray_state();
         if let Some(take) = take {
             let pipeline = self.clone();
-            tauri::async_runtime::spawn(async move {
+            self.ports.spawn_background(Box::pin(async move {
                 pipeline
                     .save_dismissed_take(
                         &take.app_ctx,
@@ -2174,7 +2175,7 @@ impl PipelineHandle {
                         take.session_id,
                     )
                     .await;
-            });
+            }));
         }
     }
 
@@ -2215,7 +2216,7 @@ impl PipelineHandle {
 
     /// `drop_archive` is false while a stop() run may still need the recording it is finishing.
     fn abort_cleanup(&self, drop_archive: bool) {
-        crate::hotkey::invalidate_pending_recording_commands(&self.app_handle);
+        self.ports.on_invalidate_pending_recording_commands();
         self.clear_learning_owner();
         self.clear_retry_audio();
         if drop_archive {
@@ -2279,11 +2280,7 @@ impl PipelineHandle {
     }
 
     pub async fn start_with_options(&self, options: PipelineStartOptions) -> Result<()> {
-        let config = self
-            .app_handle
-            .state::<storage::ConfigManager>()
-            .load()
-            .await?;
+        let config = self.ports.config().load().await?;
         self.start_with_config(config, options).await
     }
 
@@ -2305,16 +2302,12 @@ impl PipelineHandle {
         // Hold pipeline_lock for the entire setup so stop() cannot read
         // partially-initialised state (preloaded_config, audio_handle, etc.).
         let _guard = self.try_voice_start_guard().map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(
-            !self
-                .app_handle
-                .state::<crate::commands::ask::AskDictationState>()
-                .is_busy(),
-            "Ask is busy"
-        );
+        anyhow::ensure!(!self.ports.is_ask_busy(), "Ask is busy");
         validate_edit_start(&config, options)?;
         let config_data = apply_pipeline_start_options(config, options);
-        crate::edit_learning::cancel(&self.app_handle);
+        if let Some(app_handle) = self.ports.app_handle() {
+            crate::edit_learning::cancel(app_handle);
+        }
 
         // Only one caller can move Idle → Preparing. Recording is emitted only after audio
         // capture is ready, so the capsule does not tell users to speak too early.
@@ -2328,7 +2321,7 @@ impl PipelineHandle {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        {
+        if !self.ports.assume_microphone_permission_granted() {
             use crate::audio::macos_microphone::{self, Permission};
             let permission = macos_microphone::permission();
             if permission != Permission::Granted {
@@ -2355,18 +2348,17 @@ impl PipelineHandle {
                         details: None,
                         retry_count: 0,
                     };
-                    let _ = self.app_handle.emit("pipeline:error", error);
+                    self.ports.emit("pipeline:error", error);
                 }
                 self.finish_operation(&operation);
                 return Ok(());
             }
         }
-        let learning_epoch = self
-            .app_handle
-            .state::<SessionTokenStore>()
-            .snapshot()
-            .session_epoch;
-        let learning_generation = crate::edit_learning::current_generation(&self.app_handle);
+        let learning_epoch = self.ports.cloud_session().session_epoch;
+        let learning_generation = self
+            .ports
+            .app_handle()
+            .and_then(crate::edit_learning::current_generation);
         *self
             .preloaded_learning_owner
             .lock()
@@ -2375,7 +2367,7 @@ impl PipelineHandle {
             generation: learning_generation,
         });
         self.clear_retry_audio();
-        crate::audio::preview::stop_for_voice_operation(&self.app_handle);
+        self.ports.on_stop_audio_preview();
 
         // Clear accumulated text
         self.accumulated_text
@@ -2407,21 +2399,14 @@ impl PipelineHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(
             self.context_detector
-                .snapshot_for_recording_enabled(config_data.context_adaptation_enabled),
+                .as_ref()
+                .map(|detector| {
+                    detector.snapshot_for_recording_enabled(config_data.context_adaptation_enabled)
+                })
+                .unwrap_or_else(default_recording_context),
         );
-        let dictionary_store = self.app_handle.state::<storage::DictionaryStore>();
-        let dict_words = dictionary_store.words().await;
-        let correction_rules = dictionary_store
-            .enabled_correction_rules()
-            .await
-            .into_iter()
-            .map(|rule| llm::CorrectionRule {
-                id: rule.id,
-                pattern: rule.pattern,
-                replacement: rule.replacement,
-                enabled: rule.enabled,
-            })
-            .collect::<Vec<_>>();
+        let dict_words = self.ports.dictionary_words().await;
+        let correction_rules = self.ports.enabled_correction_rules().await;
         *self
             .preloaded_dictionary
             .lock()
@@ -2431,17 +2416,17 @@ impl PipelineHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(correction_rules);
 
-        let stt_cloud_session = self.app_handle.state::<SessionTokenStore>().snapshot();
+        let stt_cloud_session = self.ports.cloud_session();
         let stt_session_epoch =
             (config_data.stt_provider == "cloud").then(|| stt_cloud_session.session_epoch.clone());
         let stt_api_key = if config_data.stt_provider == "cloud" {
             stt_cloud_session.token.unwrap_or_default()
         } else {
-            match resolve_stt_config_secret(&config_data, &SystemCredentialVault) {
+            match self.ports.resolve_stt_secret(&config_data) {
                 Ok(secret) => secret,
                 Err(error) => {
                     tracing::warn!("Failed to read STT credential: {error}");
-                    let _ = self.app_handle.emit(
+                    self.ports.emit(
                         "pipeline:error",
                         "Failed to read STT credential from the system vault.",
                     );
@@ -2478,7 +2463,7 @@ impl PipelineHandle {
         if stt::config::stt_provider_requires_api_key(&config_data.stt_provider)
             && stt_api_key.is_empty()
         {
-            let _ = self.app_handle.emit(
+            self.ports.emit(
                 "pipeline:error",
                 "STT API key is not configured. Please set it in Models -> Speech Recognition.",
             );
@@ -2510,7 +2495,7 @@ impl PipelineHandle {
                 ) {
                     Ok(cfg) => Some(cfg),
                     Err(e) => {
-                        let _ = self.app_handle.emit("pipeline:error", e);
+                        self.ports.emit("pipeline:error", e);
                         *self
                             .preloaded_config
                             .lock()
@@ -2569,10 +2554,12 @@ impl PipelineHandle {
         let managed_cloud_session_token =
             (config_data.stt_provider == "cloud").then(|| stt_config.api_key.clone());
         if let Some(session_token) = managed_cloud_session_token.clone() {
-            stt::cloud::warm_managed_cloud_on_intent(self.shared_client.clone(), session_token);
+            if self.ports.app_handle().is_some() {
+                stt::cloud::warm_managed_cloud_on_intent(self.shared_client.clone(), session_token);
+            }
         }
 
-        let mut provider = match stt::create_provider(
+        let mut provider = match self.ports.stt_factory().create(
             &config_data.stt_provider,
             custom_whisper_config,
             Some(self.shared_client.clone()),
@@ -2580,8 +2567,7 @@ impl PipelineHandle {
             Ok(provider) => provider,
             Err(e) => {
                 tracing::error!("STT provider creation failed: {}", e);
-                let _ = self
-                    .app_handle
+                self.ports
                     .emit("pipeline:error", format!("STT configuration failed: {e}"));
                 *self
                     .preloaded_config
@@ -2607,12 +2593,11 @@ impl PipelineHandle {
         // operations are then polled concurrently, so speech captured while a
         // network provider connects remains queued instead of being clipped.
         let config = AudioConfig::for_device(&config_data.microphone_device);
-        let (mut handle, mut audio_rx) = match AudioCaptureHandle::start(config) {
+        let (mut handle, mut audio_rx) = match self.ports.audio_capture().start(config) {
             Ok(result) => result,
             Err(e) => {
                 tracing::error!("Audio capture failed: {}", e);
-                let _ = self
-                    .app_handle
+                self.ports
                     .emit("pipeline:error", format!("Audio capture failed: {e}"));
                 *self
                     .preloaded_config
@@ -2664,7 +2649,7 @@ impl PipelineHandle {
                 };
                 tracing::error!("Recording startup failed: {}", message);
                 handle.stop();
-                let _ = self.app_handle.emit("pipeline:error", message);
+                self.ports.emit("pipeline:error", message);
                 *self
                     .preloaded_config
                     .lock()
@@ -2768,27 +2753,29 @@ impl PipelineHandle {
         self.active_deadline_session_id
             .store(session_id, Ordering::SeqCst);
         if let Some(session_token) = managed_cloud_session_token {
-            let warmup_client = self.shared_client.clone();
-            let warmup_active_session_id = self.active_deadline_session_id.clone();
-            tokio::spawn(async move {
-                for elapsed_seconds in [240u64, 480] {
-                    if elapsed_seconds >= u64::from(effective_max_seconds) {
-                        break;
+            if self.ports.app_handle().is_some() {
+                let warmup_client = self.shared_client.clone();
+                let warmup_active_session_id = self.active_deadline_session_id.clone();
+                tokio::spawn(async move {
+                    for elapsed_seconds in [240u64, 480] {
+                        if elapsed_seconds >= u64::from(effective_max_seconds) {
+                            break;
+                        }
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(
+                            capture_ready_at.monotonic
+                                + std::time::Duration::from_secs(elapsed_seconds),
+                        ))
+                        .await;
+                        if warmup_active_session_id.load(Ordering::SeqCst) != session_id {
+                            break;
+                        }
+                        stt::cloud::warm_managed_cloud_on_intent(
+                            warmup_client.clone(),
+                            session_token.clone(),
+                        );
                     }
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(
-                        capture_ready_at.monotonic
-                            + std::time::Duration::from_secs(elapsed_seconds),
-                    ))
-                    .await;
-                    if warmup_active_session_id.load(Ordering::SeqCst) != session_id {
-                        break;
-                    }
-                    stt::cloud::warm_managed_cloud_on_intent(
-                        warmup_client.clone(),
-                        session_token.clone(),
-                    );
-                }
-            });
+                });
+            }
         }
         *self
             .recording_start
@@ -2812,29 +2799,31 @@ impl PipelineHandle {
                 .unwrap_or_else(|error| error.into_inner()) = None;
             return Ok(());
         }
-        let _ = self.app_handle.emit("pipeline:voice_mode", voice_mode);
+        self.ports.emit("pipeline:voice_mode", voice_mode);
         let device_name = self
             .audio_handle
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .and_then(AudioCaptureHandle::device_name);
-        crate::audio::device_notice::emit_changed(&self.app_handle, device_name);
-        let capture_meter = self
-            .audio_handle
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .and_then(|capture| capture.device_name().map(|name| (name, capture.meter())));
-        if let Some((name, meter)) = capture_meter {
-            crate::audio::better_microphone::schedule(self.app_handle.clone(), name, meter);
+        self.ports.events().emit_device_notice_changed(device_name);
+        if let Some(app_handle) = self.ports.app_handle() {
+            let capture_meter = self
+                .audio_handle
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .and_then(|capture| capture.device_name().map(|name| (name, capture.meter())));
+            if let Some((name, meter)) = capture_meter {
+                crate::audio::better_microphone::schedule(app_handle.clone(), name, meter);
+            }
         }
-        let _ = self
-            .app_handle
+        self.ports
             .emit("recording:deadline", recording_deadline.event);
 
         // Volume monitoring task
-        let app_handle = self.app_handle.clone();
+        let volume_events = self.ports.events();
+        let silence_ports = self.ports.clone();
         let audio_handle_ref = self.audio_handle.clone();
         let state_ref = self.state.clone();
         let volume_operation = operation.clone();
@@ -2868,9 +2857,9 @@ impl PipelineHandle {
                         .unwrap_or_else(|error| error.into_inner()),
                 );
                 if silence.observe_sample(
-                    capture_ready_at.monotonic.elapsed(),
+                    silence_ports.elapsed_since_ready(capture_ready_at),
                     level,
-                    crate::shortcut_release::all_keys_released,
+                    || silence_ports.all_keys_released(),
                 ) {
                     if let Err(error) = silence_pipeline
                         .stop_recording_operation(Some(session_id), volume_operation.clone())
@@ -2882,8 +2871,9 @@ impl PipelineHandle {
                 }
                 let vol = level.unwrap_or(0.0);
                 if !volume_operations.update_if_active(&volume_operation, || {
-                    let _ = app_handle.emit("audio:volume", vol);
-                    let _ = app_handle.emit(
+                    emit_event(volume_events.as_ref(), "audio:volume", vol);
+                    emit_event(
+                        volume_events.as_ref(),
                         "audio:volume-owned",
                         serde_json::json!({
                             "sessionId": session_id,
@@ -2909,7 +2899,7 @@ impl PipelineHandle {
             .unwrap_or_else(|error| error.into_inner()) = None;
 
         // STT streaming task — provider is already connected
-        let app_handle = self.app_handle.clone();
+        let stt_events = self.ports.events();
         let accumulated = self.accumulated_text.clone();
         let stt_control = SttTaskControl {
             id: session_id,
@@ -2965,7 +2955,7 @@ impl PipelineHandle {
                                 stt_control.id,
                                 &error,
                             ) {
-                                let _ = app_handle.emit("pipeline:error", user_error);
+                                emit_event(stt_events.as_ref(), "pipeline:error", user_error);
                             }
                             break;
                         }
@@ -2986,16 +2976,13 @@ impl PipelineHandle {
                                         if let Some(audio) = provider.take_retry_audio() {
                                             store_retry_audio_with_expiry(
                                                 &retry_audio_ref,
-                                                &app_handle,
+                                                &stt_events,
                                                 audio,
                                             );
                                         }
                                         if let Some(epoch) = stt_session_epoch.as_deref() {
-                                            crate::error::emit_owned_cloud_session_invalid(
-                                                &app_handle,
-                                                &error,
-                                                epoch,
-                                            );
+                                            stt_events
+                                                .emit_owned_cloud_session_invalid(&error, epoch);
                                         }
                                         if let Some(user_error) = latch_stt_task_error_if_active(
                                             abort_flag_ref.as_ref(),
@@ -3004,7 +2991,11 @@ impl PipelineHandle {
                                             stt_control.id,
                                             &error,
                                         ) {
-                                            let _ = app_handle.emit("pipeline:error", user_error);
+                                            emit_event(
+                                                stt_events.as_ref(),
+                                                "pipeline:error",
+                                                user_error,
+                                            );
                                         }
                                     } else {
                                         let _ = provider.take_retry_audio();
@@ -3040,7 +3031,7 @@ impl PipelineHandle {
                                             acc.push_str(&text);
                                             let current = acc.clone();
                                             drop(acc);
-                                            let _ = app_handle.emit("stt:final", &current);
+                                            emit_event(stt_events.as_ref(), "stt:final", &current);
                                         }
                                     }
                                     Some(Ok(None)) => {}
@@ -3059,16 +3050,13 @@ impl PipelineHandle {
                                             if let Some(audio) = provider.take_retry_audio() {
                                                 store_retry_audio_with_expiry(
                                                     &retry_audio_ref,
-                                                    &app_handle,
+                                                    &stt_events,
                                                     audio,
                                                 );
                                             }
                                             if let Some(epoch) = stt_session_epoch.as_deref() {
-                                                crate::error::emit_owned_cloud_session_invalid(
-                                                    &app_handle,
-                                                    &e,
-                                                    epoch,
-                                                );
+                                                stt_events
+                                                    .emit_owned_cloud_session_invalid(&e, epoch);
                                             }
                                             if let Some(user_error) = latch_stt_task_error_if_active(
                                                 abort_flag_ref.as_ref(),
@@ -3077,7 +3065,11 @@ impl PipelineHandle {
                                                 stt_control.id,
                                                 &e,
                                             ) {
-                                                let _ = app_handle.emit("pipeline:error", user_error);
+                                                emit_event(
+                                                    stt_events.as_ref(),
+                                                    "pipeline:error",
+                                                    user_error,
+                                                );
                                             }
                                         }
                                     }
@@ -3098,7 +3090,7 @@ impl PipelineHandle {
                                     active_session_id_ref.as_ref(),
                                     stt_control.id,
                                 ) {
-                                    let _ = app_handle.emit("stt:partial", &text);
+                                    emit_event(stt_events.as_ref(), "stt:partial", &text);
                                 }
                             }
                             Ok(Some(TranscriptEvent::Final { text, .. })) => {
@@ -3113,7 +3105,7 @@ impl PipelineHandle {
                                     acc.push(' ');
                                     let current = acc.clone();
                                     drop(acc);
-                                    let _ = app_handle.emit("stt:final", &current);
+                                    emit_event(stt_events.as_ref(), "stt:final", &current);
                                 }
                             }
                             Ok(Some(
@@ -3148,7 +3140,7 @@ impl PipelineHandle {
                                     if let Some(audio) = provider.take_retry_audio() {
                                         store_retry_audio_with_expiry(
                                             &retry_audio_ref,
-                                            &app_handle,
+                                            &stt_events,
                                             audio,
                                         );
                                     }
@@ -3159,7 +3151,11 @@ impl PipelineHandle {
                                         stt_control.id,
                                         &error,
                                     ) {
-                                        let _ = app_handle.emit("pipeline:error", user_error);
+                                        emit_event(
+                                            stt_events.as_ref(),
+                                            "pipeline:error",
+                                            user_error,
+                                        );
                                     }
                                 } else {
                                     let _ = provider.take_retry_audio();
@@ -3184,16 +3180,12 @@ impl PipelineHandle {
                                     if let Some(audio) = provider.take_retry_audio() {
                                         store_retry_audio_with_expiry(
                                             &retry_audio_ref,
-                                            &app_handle,
+                                            &stt_events,
                                             audio,
                                         );
                                     }
                                     if let Some(epoch) = stt_session_epoch.as_deref() {
-                                        crate::error::emit_owned_cloud_session_invalid(
-                                            &app_handle,
-                                            &e,
-                                            epoch,
-                                        );
+                                        stt_events.emit_owned_cloud_session_invalid(&e, epoch);
                                     }
                                     if let Some(user_error) = latch_stt_task_error_if_active(
                                         abort_flag_ref.as_ref(),
@@ -3202,7 +3194,11 @@ impl PipelineHandle {
                                         stt_control.id,
                                         &e,
                                     ) {
-                                        let _ = app_handle.emit("pipeline:error", user_error);
+                                        emit_event(
+                                            stt_events.as_ref(),
+                                            "pipeline:error",
+                                            user_error,
+                                        );
                                     }
                                 } else {
                                     let _ = provider.take_retry_audio();
@@ -3234,11 +3230,11 @@ impl PipelineHandle {
                             *retry_audio_ref
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner()) = Some(audio);
-                            let _ = app_handle.emit("pipeline:retry_available", true);
+                            emit_event(stt_events.as_ref(), "pipeline:retry_available", true);
                         });
                     if published {
                         let retry_cache = retry_audio_ref.clone();
-                        let retry_app = app_handle.clone();
+                        let retry_events = stt_events.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(600)).await;
                             let mut cached = retry_cache
@@ -3246,7 +3242,11 @@ impl PipelineHandle {
                                 .unwrap_or_else(|error| error.into_inner());
                             if cached.as_ref().is_some_and(|audio| audio.is_expired()) {
                                 *cached = None;
-                                let _ = retry_app.emit("pipeline:retry_available", false);
+                                emit_event(
+                                    retry_events.as_ref(),
+                                    "pipeline:retry_available",
+                                    false,
+                                );
                             }
                         });
                     }
@@ -3258,7 +3258,7 @@ impl PipelineHandle {
                     stt_control.id,
                     &error,
                 ) {
-                    let _ = app_handle.emit("pipeline:error", user_error);
+                    emit_event(stt_events.as_ref(), "pipeline:error", user_error);
                 }
             }
             if !disconnected {
@@ -3278,7 +3278,7 @@ impl PipelineHandle {
         });
 
         let deadline_pipeline = self.clone();
-        let deadline_app = self.app_handle.clone();
+        let deadline_events = self.ports.events();
         let active_deadline_session_id = self.active_deadline_session_id.clone();
         let deadline_provider_id = resolved_limit.capability.provider_id;
         tokio::spawn(async move {
@@ -3289,7 +3289,8 @@ impl PipelineHandle {
                     crate::recording_deadline::RecordingDeadlineSignal::Warning {
                         seconds_remaining,
                     } => {
-                        let _ = deadline_app.emit(
+                        emit_event(
+                            deadline_events.as_ref(),
                             "recording:deadline-warning",
                             serde_json::json!({
                                 "sessionId": session_id,
@@ -3302,7 +3303,8 @@ impl PipelineHandle {
                         );
                     }
                     crate::recording_deadline::RecordingDeadlineSignal::Reached => {
-                        let _ = deadline_app.emit(
+                        emit_event(
+                            deadline_events.as_ref(),
                             "recording:deadline-reached",
                             serde_json::json!({
                                 "sessionId": session_id,
@@ -3357,16 +3359,17 @@ impl PipelineHandle {
                 .unwrap_or_else(|error| error.into_inner())
                 .as_ref()
                 .is_some_and(|config| config.insertion_strategy == "clipboardCopyOnly");
-            if let Some(target) = target.filter(|_| !copy_only) {
-                let detector = self.context_detector.clone();
+            if let (Some(target), Some(detector)) =
+                (target.filter(|_| !copy_only), self.context_detector.clone())
+            {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 let current_operation = operation.clone();
-                self.app_handle.run_on_main_thread(move || {
+                self.ports.run_on_main_thread(Box::new(move || {
                     let restored = !sender.is_closed()
                         && !current_operation.is_cancelled()
                         && detector.restore_after_capsule_click(&target);
                     let _ = sender.send(restored);
-                })?;
+                }))?;
                 let restored = tokio::time::timeout(std::time::Duration::from_secs(2), receiver)
                     .await
                     .ok()
@@ -3399,10 +3402,7 @@ impl PipelineHandle {
         // Acquire pipeline_lock so we wait for start() to finish its setup
         // (load config, initialize audio and connect STT) before reading shared state.
         // Released before the long stt_done wait so start() isn't blocked 120s.
-        let practice_busy = self
-            .app_handle
-            .try_state::<crate::practice::PracticeState>()
-            .is_some_and(|state| state.is_busy());
+        let practice_busy = self.ports.is_practice_busy();
         let Some(guard) = acquire_voice_stop_guard(&self.pipeline_lock, practice_busy).await else {
             return Ok(());
         };
@@ -3509,7 +3509,7 @@ impl PipelineHandle {
             selected_text.as_deref().map(|s| s.len()).unwrap_or(0)
         );
         if selected_text_has_content(selected_text.as_deref()) {
-            let _ = self.app_handle.emit("capsule:selected_text", ());
+            self.ports.emit("capsule:selected_text", ());
         }
         *self
             .preloaded_selected_text
@@ -3540,7 +3540,11 @@ impl PipelineHandle {
             .take()
             .unwrap_or_else(|| {
                 self.context_detector
-                    .snapshot_for_recording_enabled(config.context_adaptation_enabled)
+                    .as_ref()
+                    .map(|detector| {
+                        detector.snapshot_for_recording_enabled(config.context_adaptation_enabled)
+                    })
+                    .unwrap_or_else(default_recording_context)
             });
         let dictionary_words = self
             .preloaded_dictionary
@@ -3583,7 +3587,7 @@ impl PipelineHandle {
             .unwrap_or(crate::voice_intent::VoiceMode::Dictate);
 
         // Extract session token before releasing guard (for cloud LLM)
-        let cloud_session = self.app_handle.state::<SessionTokenStore>().snapshot();
+        let cloud_session = self.ports.cloud_session();
         let session_epoch =
             (config.llm_provider == "cloud").then(|| cloud_session.session_epoch.clone());
         let learning_owner = self
@@ -3696,7 +3700,7 @@ impl PipelineHandle {
             || edit_selection && !selected_text_has_content(selected_text.as_deref())
         {
             self.operations.update_if_active(&operation, || {
-                let _ = self.app_handle.emit(
+                self.ports.emit(
                     "pipeline:error",
                     crate::error::UserError {
                         code: if selection_error.is_some()
@@ -3711,14 +3715,16 @@ impl PipelineHandle {
                         retry_count: 0,
                     },
                 );
-                if let Err(error) = crate::commands::ask::show_answer_window(
-                    &self.app_handle,
-                    crate::commands::ask::selection_recovery_result(
-                        raw_text.clone(),
-                        selected_text.clone(),
-                    ),
-                ) {
-                    tracing::warn!("Could not request selection recovery window: {error}");
+                if let Some(app_handle) = self.ports.app_handle() {
+                    if let Err(error) = crate::commands::ask::show_answer_window(
+                        app_handle,
+                        crate::commands::ask::selection_recovery_result(
+                            raw_text.clone(),
+                            selected_text.clone(),
+                        ),
+                    ) {
+                        tracing::warn!("Could not request selection recovery window: {error}");
+                    }
                 }
             });
             if selection_error.is_none()
@@ -3756,9 +3762,9 @@ impl PipelineHandle {
             && !operation.is_cancelled()
             && outcome_inserted_into_field(&polish_outcome)
         {
-            if let Some(owner) = learning_owner {
+            if let (Some(owner), Some(app_handle)) = (learning_owner, self.ports.app_handle()) {
                 crate::edit_learning::track_after_insert(
-                    &self.app_handle,
+                    app_handle,
                     polish_outcome.final_text.clone(),
                     operation.abort_flag(),
                     owner.session_epoch,
@@ -3790,7 +3796,7 @@ impl PipelineHandle {
         );
 
         if !operation.is_cancelled() {
-            let _ = self.app_handle.emit(
+            self.ports.emit(
                 "pipeline:timing",
                 serde_json::json!({
                     "stt_ms": stt_elapsed.as_millis() as u64,
@@ -3799,7 +3805,7 @@ impl PipelineHandle {
                     "recording_ms": duration_ms,
                 }),
             );
-            let _ = self.app_handle.emit("pipeline:context", app_ctx.summary());
+            self.ports.emit("pipeline:context", app_ctx.summary());
         }
 
         // Save to history
@@ -3857,9 +3863,7 @@ impl PipelineHandle {
                     .is_ok()
                 {
                     control.abort.notify_one();
-                    let _ = self
-                        .app_handle
-                        .emit("pipeline:error", error.to_user_error());
+                    self.ports.emit("pipeline:error", error.to_user_error());
                     self.finish_operation(operation);
                 }
                 return Ok(SttWaitOutcome::Interrupted);
@@ -3897,7 +3901,7 @@ impl PipelineHandle {
         if raw_text.is_empty() {
             let outcome = empty_recognition_outcome(heard_audio);
             if outcome == SttWaitOutcome::RecognitionEmpty {
-                let _ = self.app_handle.emit(
+                self.ports.emit(
                     "pipeline:error",
                     crate::error::UserError {
                         code: "stt_empty_result".into(),
@@ -3909,9 +3913,7 @@ impl PipelineHandle {
                 self.finish_operation(operation);
                 return Ok(outcome);
             }
-            let _ = self
-                .app_handle
-                .emit("pipeline:error", no_speech_user_error());
+            self.ports.emit("pipeline:error", no_speech_user_error());
             self.finish_operation(operation);
             return Ok(SttWaitOutcome::NoSpeech);
         }
@@ -3950,7 +3952,7 @@ impl PipelineHandle {
             crate::voice_intent::plan_voice_provider_work(voice_mode, raw_text, &voice_intent);
         let Some(provider_text) = provider_plan.provider_input.as_deref() else {
             let message = "Search must bypass the language model and use the safe search executor.";
-            let _ = self.app_handle.emit(
+            self.ports.emit(
                 "pipeline:error",
                 crate::error::UserError {
                     code: "voice_route_failed".to_string(),
@@ -3994,11 +3996,15 @@ impl PipelineHandle {
                 } else {
                     "This voice command needs a configured LLM provider or Cloud sign-in."
                 };
-                if let Err(error) =
-                    crate::commands::ask::show_error_window(&self.app_handle, message.to_string())
-                {
+                let ask_window_result = match self.ports.app_handle() {
+                    Some(app_handle) => {
+                        crate::commands::ask::show_error_window(app_handle, message.to_string())
+                    }
+                    None => Err("no Tauri runtime available".to_string()),
+                };
+                if let Err(error) = ask_window_result {
                     tracing::warn!("Failed to show selected-text no-LLM Ask error window: {error}");
-                    let _ = self.app_handle.emit(
+                    self.ports.emit(
                         "pipeline:error",
                         crate::error::UserError {
                             code: "llm_failed".to_string(),
@@ -4027,9 +4033,7 @@ impl PipelineHandle {
                 .await;
             if let (Err(error), false) = (&output_result, operation.is_cancelled()) {
                 tracing::error!("Output failed: {}", error);
-                let _ = self
-                    .app_handle
-                    .emit("pipeline:error", output_user_error(error));
+                self.ports.emit("pipeline:error", output_user_error(error));
             }
             let intentional_copy =
                 output::InsertionStrategy::from_config_value(&config.insertion_strategy)
@@ -4071,11 +4075,13 @@ impl PipelineHandle {
             .allow_streaming
             .then(|| streaming_insert_strategy_for_runtime(config, selected_text.as_deref()))
             .flatten();
-        let mut streaming_worker = streaming_strategy.map(|strategy| {
-            spawn_streaming_insert_worker(
-                self.app_handle.clone(),
+        let mut streaming_worker = streaming_strategy.and_then(|strategy| {
+            let app_handle = self.ports.app_handle()?.clone();
+            let detector = self.context_detector.clone()?;
+            Some(spawn_streaming_insert_worker(
+                app_handle,
                 operation.clone(),
-                self.context_detector.clone(),
+                detector,
                 strategy,
                 output::windows_sendinput::WindowsSendInputOptions {
                     newline_mode:
@@ -4085,7 +4091,7 @@ impl PipelineHandle {
                 },
                 app_ctx.target_guard.clone(),
                 app_ctx.profile.app_label.clone(),
-            )
+            ))
         });
         let streaming_sender = streaming_worker
             .as_ref()
@@ -4093,16 +4099,16 @@ impl PipelineHandle {
 
         // The callback remains synchronous for the LLM stream. UI updates happen
         // immediately; optional target-app insertion is drained by a worker.
-        let app_handle = self.app_handle.clone();
+        let chunk_ports = self.ports.clone();
         let chunk_owner = ask_cloud_owner.clone();
         let on_chunk: llm::ChunkCallback = Box::new(move |chunk: &str| {
             if !ask_draft_cloud_session_is_current(
                 chunk_owner.as_ref(),
-                &app_handle.state::<SessionTokenStore>().snapshot(),
+                &chunk_ports.cloud_session(),
             ) {
                 return;
             }
-            let _ = app_handle.emit("llm:chunk", chunk);
+            chunk_ports.emit("llm:chunk", chunk);
             if let Some(sender) = streaming_sender.as_ref() {
                 let _ = sender.send(chunk.to_string());
             }
@@ -4167,7 +4173,7 @@ impl PipelineHandle {
 
         if !ask_draft_cloud_session_is_current(
             ask_cloud_owner.as_ref(),
-            &self.app_handle.state::<SessionTokenStore>().snapshot(),
+            &self.ports.cloud_session(),
         ) {
             return PolishTextOutcome::with_history_status(
                 String::new(),
@@ -4180,7 +4186,7 @@ impl PipelineHandle {
         drop(on_chunk);
         if !ask_draft_cloud_session_is_current(
             ask_cloud_owner.as_ref(),
-            &self.app_handle.state::<SessionTokenStore>().snapshot(),
+            &self.ports.cloud_session(),
         ) {
             return PolishTextOutcome::with_history_status(
                 String::new(),
@@ -4225,25 +4231,35 @@ impl PipelineHandle {
                                     let suffix_target = app_ctx.target_guard.clone();
                                     let suffix_guard = Arc::new(move || {
                                         !suffix_operation.is_cancelled()
-                                            && suffix_detector
-                                                .observe_output_target_now(&suffix_target)
-                                                == app_detector::cache::TargetObservation::Matched
+                                            && suffix_detector.as_ref().is_some_and(|detector| {
+                                                detector.observe_output_target_now(&suffix_target)
+                                                    == app_detector::cache::TargetObservation::Matched
+                                            })
                                     });
-                                    match output::output_stream_chunk_with_guard(
-                                        &self.app_handle,
-                                        &suffix,
-                                        report.strategy,
-                                        output::windows_sendinput::WindowsSendInputOptions {
-                                            newline_mode: output::windows_sendinput::WindowsSendInputNewlineMode::from_config_value(
-                                                &config.windows_sendinput_newline_mode,
-                                            ),
-                                        },
-                                        suffix_guard,
-                                    )
-                                    .await
-                                    {
+                                    let suffix_result = match self.ports.app_handle() {
+                                        Some(app_handle) => {
+                                            output::output_stream_chunk_with_guard(
+                                                app_handle,
+                                                &suffix,
+                                                report.strategy,
+                                                output::windows_sendinput::WindowsSendInputOptions {
+                                                    newline_mode: output::windows_sendinput::WindowsSendInputNewlineMode::from_config_value(
+                                                        &config.windows_sendinput_newline_mode,
+                                                    ),
+                                                },
+                                                suffix_guard,
+                                            )
+                                            .await
+                                        }
+                                        None => Err(
+                                            "Streaming suffix output requires a Tauri runtime"
+                                                .to_string(),
+                                        ),
+                                    };
+                                    match suffix_result {
                                         Ok(insert_result)
-                                            if insert_result.status == output::InsertStatus::Inserted
+                                            if insert_result.status
+                                                == output::InsertStatus::Inserted
                                                 && insert_result.chars_inserted
                                                     == suffix.chars().count() =>
                                         {
@@ -4390,9 +4406,7 @@ impl PipelineHandle {
                         history_output_metadata_for_output_result(delivered.as_ref(), true);
                     if let Err(error) = delivered {
                         if !operation.is_cancelled() {
-                            let _ = self
-                                .app_handle
-                                .emit("pipeline:error", output_user_error(&error));
+                            self.ports.emit("pipeline:error", output_user_error(&error));
                         }
                     }
                     return PolishTextOutcome {
@@ -4446,7 +4460,7 @@ impl PipelineHandle {
                 )
                 .await;
                 if !operation.is_cancelled() {
-                    let _ = self.app_handle.emit("pipeline:voice_execution", &execution);
+                    self.ports.emit("pipeline:voice_execution", &execution);
                 }
 
                 let metadata = merge_execution_output_metadata(
@@ -4463,7 +4477,9 @@ impl PipelineHandle {
             }
             Err(e) => {
                 if let Some(epoch) = session_epoch.as_deref() {
-                    crate::error::emit_owned_cloud_session_invalid(&self.app_handle, &e, epoch);
+                    self.ports
+                        .events()
+                        .emit_owned_cloud_session_invalid(&e, epoch);
                 }
                 let elapsed = llm_start.elapsed();
                 if operation.is_cancelled() {
@@ -4473,9 +4489,7 @@ impl PipelineHandle {
                 if let Some(report) = streaming_report.as_ref() {
                     if report.has_inserted_text() {
                         tracing::error!("LLM polish failed after partial streaming insert");
-                        let _ = self
-                            .app_handle
-                            .emit("pipeline:error", llm_polish_user_error(&e));
+                        self.ports.emit("pipeline:error", llm_polish_user_error(&e));
                         let mut partial_report = report.clone();
                         partial_report.failed = true;
                         partial_report.error_message = Some(polish_history_error(&e));
@@ -4505,9 +4519,7 @@ impl PipelineHandle {
 
                 tracing::error!("LLM polish failed");
 
-                let _ = self
-                    .app_handle
-                    .emit("pipeline:error", llm_polish_user_error(&e));
+                self.ports.emit("pipeline:error", llm_polish_user_error(&e));
                 if selected_text_has_content(selected_text_for_execution.as_deref())
                     || voice_intent_requires_generated_output(
                         voice_intent.kind,
@@ -4532,8 +4544,7 @@ impl PipelineHandle {
                     .await;
                 if let (Err(output_error), false) = (&output_result, operation.is_cancelled()) {
                     tracing::error!("Output failed: {}", output_error);
-                    let _ = self
-                        .app_handle
+                    self.ports
                         .emit("pipeline:error", output_user_error(output_error));
                 }
                 let output_metadata = history_output_metadata_with_prior_error(
@@ -4580,20 +4591,9 @@ impl PipelineHandle {
         // Ask drops this future when the user cancels; the pipeline must not stay in Polishing.
         let _idle_on_drop = self.idle_when_dropped(&operation);
 
-        let dictionary_store = self.app_handle.state::<storage::DictionaryStore>();
-        let dictionary_words = dictionary_store.words().await;
-        let correction_rules = dictionary_store
-            .enabled_correction_rules()
-            .await
-            .into_iter()
-            .map(|rule| llm::CorrectionRule {
-                id: rule.id,
-                pattern: rule.pattern,
-                replacement: rule.replacement,
-                enabled: rule.enabled,
-            })
-            .collect::<Vec<_>>();
-        let current_session = self.app_handle.state::<SessionTokenStore>().snapshot();
+        let dictionary_words = self.ports.dictionary_words().await;
+        let correction_rules = self.ports.enabled_correction_rules().await;
+        let current_session = self.ports.cloud_session();
         let cloud_session = if let Some(expected) = expected_session {
             crate::commands::ask::ensure_ask_cloud_session_current(expected, &current_session)?;
             expected.clone()
@@ -4672,7 +4672,7 @@ impl PipelineHandle {
                 },
             )
             .await;
-        let _ = self.app_handle.emit("history:changed", ());
+        self.ports.emit("history:changed", ());
         id
     }
 
@@ -4721,7 +4721,7 @@ impl PipelineHandle {
             )
             .await;
         if let (Some(event), Some(history_id)) = (event, id) {
-            let _ = self.app_handle.emit(
+            self.ports.emit(
                 event,
                 serde_json::json!({
                     "historyId": history_id,
@@ -4779,27 +4779,32 @@ impl PipelineHandle {
             citations: None,
             citation_supports: None,
         };
-        let config_manager = self.app_handle.state::<storage::ConfigManager>();
-        let history = self.app_handle.state::<storage::HistoryStore>();
-        match config_manager.with_current_history_privacy(|current_privacy| {
-            let Some((policy, audio)) = prepare_history_retention(
-                config,
-                current_privacy,
-                audio,
-                entry.output_status.as_deref(),
-            ) else {
-                return Ok(None);
-            };
-            history.add_with_audio_sync(entry, &policy, audio)
-        }) {
+        let history = self.ports.history_store()?;
+        match self
+            .ports
+            .config()
+            .with_current_history_privacy(|current_privacy| {
+                let Some((policy, audio)) = prepare_history_retention(
+                    config,
+                    current_privacy,
+                    audio,
+                    entry.output_status.as_deref(),
+                ) else {
+                    return Ok(None);
+                };
+                history.add_with_audio_sync(entry, &policy, audio)
+            }) {
             Ok(id) => {
                 if let Some(id) = id {
-                    if let Err(error) =
+                    let sync_result = if let Some(app_handle) = self.ports.app_handle() {
                         crate::history_sync_commands::enqueue_saved_history_if_authorized(
-                            &self.app_handle,
-                            id,
+                            app_handle, id,
                         )
-                    {
+                        .map_err(anyhow::Error::msg)
+                    } else {
+                        self.ports.enqueue_history_sync(id)
+                    };
+                    if let Err(error) = sync_result {
                         tracing::error!("Failed to queue history for synchronization: {error}");
                     }
                 }
@@ -4833,13 +4838,11 @@ impl PipelineHandle {
             report.attempted_chunks,
             chars_inserted
         );
-        let _ = self
-            .app_handle
-            .emit("pipeline:insert_result", &insert_result);
+        self.ports.emit("pipeline:insert_result", &insert_result);
         if let Some(user_error) = warning {
-            let _ = self.app_handle.emit("pipeline:warning", &user_error);
+            self.ports.emit("pipeline:warning", &user_error);
         }
-        let _ = self.app_handle.emit("pipeline:target_app", app_name);
+        self.ports.emit("pipeline:target_app", app_name);
     }
 
     async fn copy_streaming_recovery_to_clipboard(
@@ -4873,34 +4876,36 @@ impl PipelineHandle {
             auto_paste: false,
         };
 
-        match output::output_with_strategy(
-            &self.app_handle,
-            text,
-            output::InsertionStrategy::ClipboardCopyOnly,
-            clipboard_options,
-            output::windows_sendinput::WindowsSendInputOptions {
-                newline_mode:
-                    output::windows_sendinput::WindowsSendInputNewlineMode::from_config_value(
-                        &config.windows_sendinput_newline_mode,
-                    ),
-            },
-        )
-        .await
-        {
+        let copy_result = match self.ports.app_handle() {
+            Some(app_handle) => output::output_with_strategy(
+                app_handle,
+                text,
+                output::InsertionStrategy::ClipboardCopyOnly,
+                clipboard_options,
+                output::windows_sendinput::WindowsSendInputOptions {
+                    newline_mode:
+                        output::windows_sendinput::WindowsSendInputNewlineMode::from_config_value(
+                            &config.windows_sendinput_newline_mode,
+                        ),
+                },
+            )
+            .await
+            .map_err(anyhow::Error::msg),
+            None => self
+                .ports
+                .deliver_text(text, output::InsertionStrategy::ClipboardCopyOnly),
+        };
+        match copy_result {
             Ok(mut outcome) => {
                 outcome.insert_result = outcome.insert_result.with_warning(&warning);
-                let _ = self
-                    .app_handle
+                self.ports
                     .emit("pipeline:insert_result", &outcome.insert_result);
-                let _ = self.app_handle.emit("pipeline:warning", &warning);
-                let _ = self.app_handle.emit("pipeline:target_app", app_name);
+                self.ports.emit("pipeline:warning", &warning);
+                self.ports.emit("pipeline:target_app", app_name);
             }
             Err(error) => {
                 tracing::error!("Failed to copy streaming recovery text to clipboard: {error}");
-                let error = anyhow::anyhow!(error);
-                let _ = self
-                    .app_handle
-                    .emit("pipeline:error", output_user_error(&error));
+                self.ports.emit("pipeline:error", output_user_error(&error));
             }
         }
     }
@@ -4924,7 +4929,9 @@ impl PipelineHandle {
         let target_warning = if strategy_uses_automated_input(permitted_strategy) {
             match self
                 .context_detector
-                .observe_output_target_now(target_guard)
+                .as_ref()
+                .map(|detector| detector.observe_output_target_now(target_guard))
+                .unwrap_or(app_detector::cache::TargetObservation::Unavailable)
             {
                 app_detector::cache::TargetObservation::Matched => None,
                 app_detector::cache::TargetObservation::Changed => Some(crate::error::UserError {
@@ -4975,7 +4982,7 @@ impl PipelineHandle {
                         details: None,
                         retry_count: 0,
                     };
-                    let _ = self.app_handle.emit("pipeline:warning", &ue);
+                    self.ports.emit("pipeline:warning", &ue);
                     output::InsertionStrategy::ClipboardPaste
                 } else {
                     tracing::warn!("xdotool not found, keyboard output may fail: {}", reason);
@@ -5003,30 +5010,36 @@ impl PipelineHandle {
         let execution_guard = Arc::new(move || {
             !owned_operation.is_cancelled()
                 && (!requires_target
-                    || detector.observe_output_target_now(&expected_target)
-                        == app_detector::cache::TargetObservation::Matched)
+                    || detector.as_ref().is_some_and(|detector| {
+                        detector.observe_output_target_now(&expected_target)
+                            == app_detector::cache::TargetObservation::Matched
+                    }))
         });
         let copy_operation = operation.clone();
-        let output_result = crate::retry_audio::cancellable_retry(
-            operation.cancel_receiver(),
-            output::output_with_guard(
-                &self.app_handle,
-                text,
-                effective_strategy,
-                clipboard_options,
-                output::windows_sendinput::WindowsSendInputOptions {
-                    newline_mode:
-                        output::windows_sendinput::WindowsSendInputNewlineMode::from_config_value(
-                            &config.windows_sendinput_newline_mode,
-                        ),
-                },
-                output::OutputGuards {
-                    insert: execution_guard,
-                    copy: Arc::new(move || !copy_operation.is_cancelled()),
-                },
-            ),
-        )
-        .await;
+        let output_result = match self.ports.app_handle() {
+            Some(app_handle) => crate::retry_audio::cancellable_retry(
+                operation.cancel_receiver(),
+                output::output_with_guard(
+                    app_handle,
+                    text,
+                    effective_strategy,
+                    clipboard_options,
+                    output::windows_sendinput::WindowsSendInputOptions {
+                        newline_mode:
+                            output::windows_sendinput::WindowsSendInputNewlineMode::from_config_value(
+                                &config.windows_sendinput_newline_mode,
+                            ),
+                    },
+                    output::OutputGuards {
+                        insert: execution_guard,
+                        copy: Arc::new(move || !copy_operation.is_cancelled()),
+                    },
+                ),
+            )
+            .await
+            .map(|res| res.map_err(anyhow::Error::msg)),
+            None => Some(self.ports.deliver_text(text, effective_strategy)),
+        };
         let Some(output_result) = output_result.filter(|_| !operation.is_cancelled()) else {
             anyhow::bail!("Voice operation was cancelled during output");
         };
@@ -5047,23 +5060,21 @@ impl PipelineHandle {
             output_outcome.insert_result.chars_inserted
         );
         let insert_result = output_outcome.insert_result.clone();
-        let _ = self
-            .app_handle
-            .emit("pipeline:insert_result", &insert_result);
+        self.ports.emit("pipeline:insert_result", &insert_result);
 
         if let Some(user_error) = output_outcome.warning {
             tracing::info!("Output completed with warning: {}", user_error.code);
-            let _ = self.app_handle.emit("pipeline:warning", &user_error);
+            self.ports.emit("pipeline:warning", &user_error);
         } else if configured_strategy == output::InsertionStrategy::ClipboardCopyOnly
             && insert_result.status == output::InsertStatus::CopiedFallback
         {
-            let _ = self.app_handle.emit(
+            self.ports.emit(
                 "capsule:alert",
                 serde_json::json!({ "kind": "clipboard_copied" }),
             );
         }
 
-        let _ = self.app_handle.emit("pipeline:target_app", app_name);
+        self.ports.emit("pipeline:target_app", app_name);
         Ok(insert_result)
     }
 
@@ -5088,12 +5099,7 @@ impl PipelineHandle {
     /// Pre-warm the active STT and LLM hosts concurrently so the next dictation can reuse TLS.
     /// Called after startup and whenever provider connection settings change.
     pub async fn pre_warm(&self) {
-        let Ok(config) = self
-            .app_handle
-            .state::<storage::ConfigManager>()
-            .load()
-            .await
-        else {
+        let Ok(config) = self.ports.config().load().await else {
             tracing::debug!("Provider pre-warm skipped because settings could not be read");
             return;
         };
@@ -7651,6 +7657,7 @@ mod tests {
             &mut cloud_retry,
             fresh_cloud_token.to_string(),
             client.clone(),
+            &crate::pipeline_ports::DefaultSttProviderFactory,
             cancel_rx,
         )
         .with_subscriber(subscriber)
@@ -7707,6 +7714,7 @@ mod tests {
             &mut whisper_retry,
             whisper_token.to_string(),
             client,
+            &crate::pipeline_ports::DefaultSttProviderFactory,
             w_cancel_rx,
         )
         .await

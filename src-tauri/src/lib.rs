@@ -38,6 +38,7 @@ mod output_target_interaction;
 pub mod paste_last;
 pub mod personalization;
 pub mod pipeline;
+pub mod pipeline_ports;
 pub mod platform;
 pub mod practice;
 mod practice_shortcut;

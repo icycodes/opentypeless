@@ -147,6 +147,8 @@ fn audio_channel_capacity(config: &AudioConfig) -> usize {
     AUDIO_CHANNEL_BUFFER_DURATION_MS.div_ceil(chunk_duration_ms) as usize
 }
 
+type SharedAudioTx = Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>;
+
 /// Handle to control audio capture running on a dedicated thread.
 /// This is Send + Sync safe because it only holds channels and atomic state.
 pub struct AudioCaptureHandle {
@@ -155,6 +157,150 @@ pub struct AudioCaptureHandle {
     startup_waiter: Option<CaptureStartupWaiter>,
     volume: Arc<Mutex<f32>>,
     status: CaptureStatus,
+    synthetic_audio_tx: Option<SharedAudioTx>,
+    synthetic_auto_close_on_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// Deterministic controller for a synthetic [`AudioCaptureHandle`] used in tests
+/// and async simulations.
+pub struct SyntheticCaptureControl {
+    startup_notifier: Mutex<Option<CaptureStartupNotifier>>,
+    audio_tx: SharedAudioTx,
+    auto_close_on_stop: Arc<std::sync::atomic::AtomicBool>,
+    stop_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+    device_name: Arc<Mutex<Option<String>>>,
+    volume: Arc<Mutex<f32>>,
+    status: CaptureStatus,
+}
+
+impl SyntheticCaptureControl {
+    /// Signal that capture startup succeeded at `ready_at`.
+    pub fn mark_ready(&self, ready_at: crate::recording_deadline::CaptureReadyAt) {
+        {
+            let mut state = self
+                .status
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *state == CaptureState::Starting {
+                *state = CaptureState::Recording;
+            }
+        }
+        if let Some(mut notifier) = self
+            .startup_notifier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            notifier.ready(ready_at);
+        }
+    }
+
+    /// Signal that capture startup failed before recording began.
+    pub fn mark_startup_failed(&self, message: impl Into<String>) {
+        let message = message.into();
+        mark_capture_failed(&self.status, &self.volume, message.clone());
+        if let Some(mut notifier) = self
+            .startup_notifier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            notifier.failed(message);
+        }
+    }
+
+    /// Configure whether `AudioCaptureHandle::stop()` immediately closes the PCM channel.
+    pub fn set_auto_close_on_stop(&self, auto_close: bool) {
+        self.auto_close_on_stop
+            .store(auto_close, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Attempt to push a PCM chunk without awaiting.
+    pub fn try_send_chunk(
+        &self,
+        pcm: Vec<u8>,
+    ) -> std::result::Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        let sender = self
+            .audio_tx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        match sender {
+            Some(tx) => tx.try_send(pcm),
+            None => Err(mpsc::error::TrySendError::Closed(pcm)),
+        }
+    }
+
+    /// Push a PCM chunk asynchronously, returning `false` if the audio stream is closed.
+    pub async fn send_chunk(&self, pcm: Vec<u8>) -> bool {
+        let sender = self
+            .audio_tx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        match sender {
+            Some(tx) => tx.send(pcm).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// Close the PCM chunk channel (as when the real capture thread exits).
+    pub fn close_audio(&self) {
+        *self
+            .audio_tx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    /// Inject a mid-recording capture failure into [`CaptureStatus`].
+    pub fn inject_capture_error(&self, message: impl Into<String>) {
+        mark_capture_failed(&self.status, &self.volume, message.into());
+    }
+
+    /// Update the synthetic microphone volume, heard-audio flag, and input freshness.
+    pub fn set_volume(&self, level: f32, heard_audio: bool, fresh_input: bool) {
+        *self
+            .volume
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = level;
+        self.status
+            .heard_audio
+            .store(heard_audio, std::sync::atomic::Ordering::SeqCst);
+        *self
+            .status
+            .last_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = fresh_input.then(std::time::Instant::now);
+    }
+
+    /// Set the reported input device name.
+    pub fn set_device_name(&self, name: Option<String>) {
+        *self
+            .device_name
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = name;
+    }
+
+    /// Returns `true` once `AudioCaptureHandle::stop()` (or drop) has been called.
+    pub fn is_stopped(&self) -> bool {
+        let disconnected = matches!(
+            self.stop_rx
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        disconnected || self.state() == CaptureState::Idle
+    }
+
+    pub fn state(&self) -> CaptureState {
+        *self
+            .status
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
 }
 
 #[derive(Clone)]
@@ -229,6 +375,41 @@ impl CaptureMeter {
 }
 
 impl AudioCaptureHandle {
+    /// Create a synthetic capture handle with controllable startup readiness,
+    /// PCM chunk streaming, capture errors, and meter state.
+    pub fn synthetic_with_control(
+        channel_capacity: usize,
+    ) -> (Self, mpsc::Receiver<Vec<u8>>, SyntheticCaptureControl) {
+        let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(channel_capacity.max(1));
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let volume = Arc::new(Mutex::new(0.0f32));
+        let status = CaptureStatus::new();
+        let (startup_notifier, startup_waiter) = capture_startup_channel();
+        let device_name = Arc::new(Mutex::new(None));
+        let shared_audio_tx = Arc::new(Mutex::new(Some(audio_tx)));
+        let auto_close_on_stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let handle = Self {
+            device_name: device_name.clone(),
+            stop_tx: Some(stop_tx),
+            startup_waiter: Some(startup_waiter),
+            volume: volume.clone(),
+            status: status.clone(),
+            synthetic_audio_tx: Some(shared_audio_tx.clone()),
+            synthetic_auto_close_on_stop: Some(auto_close_on_stop.clone()),
+        };
+        let control = SyntheticCaptureControl {
+            startup_notifier: Mutex::new(Some(startup_notifier)),
+            audio_tx: shared_audio_tx,
+            auto_close_on_stop,
+            stop_rx: Mutex::new(stop_rx),
+            device_name,
+            volume,
+            status,
+        };
+        (handle, audio_rx, control)
+    }
+
     #[cfg(test)]
     pub(crate) fn synthetic_recording() -> (Self, std::sync::mpsc::Receiver<()>) {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
@@ -244,6 +425,8 @@ impl AudioCaptureHandle {
                     last_input: Arc::new(Mutex::new(Some(std::time::Instant::now()))),
                     heard_audio: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 },
+                synthetic_audio_tx: None,
+                synthetic_auto_close_on_stop: None,
             },
             stop_rx,
         )
@@ -297,6 +480,8 @@ impl AudioCaptureHandle {
                 startup_waiter: Some(startup_waiter),
                 volume,
                 status,
+                synthetic_audio_tx: None,
+                synthetic_auto_close_on_stop: None,
             },
             audio_rx,
         ))
@@ -316,6 +501,13 @@ impl AudioCaptureHandle {
     pub fn stop(&mut self) {
         // Signal the capture thread to stop
         self.stop_tx = None;
+        if let (Some(tx), Some(auto_close)) =
+            (&self.synthetic_audio_tx, &self.synthetic_auto_close_on_stop)
+        {
+            if auto_close.load(std::sync::atomic::Ordering::SeqCst) {
+                *tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
         *self.volume.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
         *self.status.state.lock().unwrap_or_else(|e| e.into_inner()) = CaptureState::Idle;
     }
@@ -921,6 +1113,8 @@ mod tests {
             startup_waiter: None,
             volume: Arc::new(Mutex::new(0.5)),
             status: CaptureStatus::new(),
+            synthetic_audio_tx: None,
+            synthetic_auto_close_on_stop: None,
         };
         let status = capture.status();
         mark_capture_failed(&status, &capture.volume, "device disconnected".into());
@@ -946,6 +1140,8 @@ mod tests {
             startup_waiter: None,
             volume: Arc::new(Mutex::new(0.5)),
             status: CaptureStatus::new(),
+            synthetic_audio_tx: None,
+            synthetic_auto_close_on_stop: None,
         };
         let status = capture.status();
         capture.stop();
@@ -1008,6 +1204,8 @@ mod tests {
                 last_input: Arc::new(Mutex::new(Some(std::time::Instant::now()))),
                 heard_audio: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             },
+            synthetic_audio_tx: None,
+            synthetic_auto_close_on_stop: None,
         };
         let meter = capture.meter();
         assert_eq!(meter.level(), Some(0.2));
