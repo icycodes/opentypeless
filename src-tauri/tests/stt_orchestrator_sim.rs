@@ -255,11 +255,13 @@ struct SimEventSink {
 }
 
 impl SimEventSink {
+    fn drain_events(&self) -> Vec<(String, serde_json::Value)> {
+        self.events.lock().unwrap().drain(..).collect()
+    }
+
     fn drain_names(&self) -> Vec<String> {
-        self.events
-            .lock()
-            .unwrap()
-            .drain(..)
+        self.drain_events()
+            .into_iter()
             .map(|(name, _)| name)
             .collect()
     }
@@ -1218,5 +1220,239 @@ async fn active_stt_session_id_is_strictly_monotonic_nonzero_across_wait_for_stt
     let rows = sim.ports.history.list(20, 0).await.expect("list history");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].raw_text, "session 2 after timeout");
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_and_empty_takes_emit_idle_only_after_history_save_and_survive_immediate_restart() {
+    let mut sim = SimHarness::new(1501);
+
+    // Part 1: Verify Idle is emitted only AFTER history:changed / pipeline:failed_take
+    // for both empty recognition and STT disconnect errors.
+    for (case_idx, disconnect_mode) in [
+        SttDisconnectMode::Empty,
+        SttDisconnectMode::Error("simulated 503 on disconnect".to_string()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sim.ports.audio.push_script(CaptureScript::default());
+        sim.ports.stt.push_script(ScriptedSttBehavior {
+            disconnect_delay_ms: 20,
+            disconnect_mode,
+            ..ScriptedSttBehavior::default()
+        });
+        sim.pipeline.start().await.expect("start failed take");
+        sim.push_chunks_and_settle(2, case_idx as u8).await;
+        let _ = sim.ports.events.drain_events();
+
+        sim.pipeline.stop().await.expect("stop failed take");
+        sim.settle(30).await;
+
+        let events = sim.ports.events.drain_events();
+        let history_pos = events
+            .iter()
+            .position(|(name, _)| name == "history:changed")
+            .expect("expected history:changed event for recoverable failed take");
+        let idle_pos = events
+            .iter()
+            .position(|(name, payload)| name == "pipeline:state" && payload == "idle")
+            .expect("expected pipeline:state=idle event");
+        assert!(
+            history_pos < idle_pos,
+            "case {case_idx}: pipeline:state=idle (idx {idle_pos}) must not fire before \
+             history:changed (idx {history_pos}); events={events:?}"
+        );
+    }
+
+    // Part 2: Concurrent restart racing stop() on a failed take must not drop the failed take.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_delay_ms: 30,
+        disconnect_mode: SttDisconnectMode::Empty,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start session 3");
+    sim.push_chunks_and_settle(3, 3).await;
+
+    // Queue scripts for session 4 which tries to start as soon as Idle appears.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("session 4 ok".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+
+    let stop_pipeline = sim.pipeline.clone();
+    let restart_pipeline = sim.pipeline.clone();
+    let stop_task = tokio::spawn(async move { stop_pipeline.stop().await });
+    let restart_task = tokio::spawn(async move {
+        loop {
+            if restart_pipeline.current_state() == PipelineState::Idle {
+                return restart_pipeline.start().await;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+
+    stop_task.await.expect("stop join").expect("stop ok");
+    restart_task
+        .await
+        .expect("restart join")
+        .expect("restart ok");
+
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Recording);
+    sim.push_chunks_and_settle(2, 4).await;
+    sim.pipeline.stop().await.expect("stop session 4");
+    sim.settle(50).await;
+    sim.record_step("after_concurrent_restart", PipelineState::Recording)
+        .await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    let failed_count = rows
+        .iter()
+        .filter(|r| {
+            r.output_status.as_deref() == Some(storage::HISTORY_STATUS_RECOGNITION_FAILED)
+                && r.has_audio
+        })
+        .count();
+    assert_eq!(
+        failed_count, 3,
+        "all 3 failed takes must be preserved in SQLite with audio"
+    );
+    assert!(
+        rows.iter().any(|r| r.raw_text == "session 4 ok"),
+        "session 4 transcript must be saved"
+    );
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_and_dismiss_during_stt_errors_never_leak_retry_audio_or_stale_events() {
+    let sim = SimHarness::new(1502);
+
+    let cases: Vec<(&str, ScriptedSttBehavior, bool)> = vec![
+        (
+            "abort_on_disconnect_error",
+            ScriptedSttBehavior {
+                disconnect_delay_ms: 40,
+                disconnect_mode: SttDisconnectMode::Error("503 during disconnect".to_string()),
+                retain_retry_audio_on_failure: true,
+                ..ScriptedSttBehavior::default()
+            },
+            false,
+        ),
+        (
+            "dismiss_on_disconnect_error",
+            ScriptedSttBehavior {
+                disconnect_delay_ms: 40,
+                disconnect_mode: SttDisconnectMode::Error("503 during disconnect".to_string()),
+                retain_retry_audio_on_failure: true,
+                ..ScriptedSttBehavior::default()
+            },
+            true,
+        ),
+        (
+            "abort_on_send_audio_error",
+            ScriptedSttBehavior {
+                send_error_after_chunks: Some(2),
+                retain_retry_audio_on_failure: true,
+                ..ScriptedSttBehavior::default()
+            },
+            false,
+        ),
+        (
+            "abort_on_transcript_error_event",
+            ScriptedSttBehavior {
+                recv_events: vec![TranscriptEvent::Error {
+                    message: "provider stream error".to_string(),
+                }],
+                retain_retry_audio_on_failure: true,
+                ..ScriptedSttBehavior::default()
+            },
+            false,
+        ),
+        (
+            "abort_on_recv_transport_error",
+            ScriptedSttBehavior {
+                recv_error: Some("socket reset".to_string()),
+                retain_retry_audio_on_failure: true,
+                ..ScriptedSttBehavior::default()
+            },
+            false,
+        ),
+    ];
+
+    for (idx, (label, behavior, use_dismiss)) in cases.into_iter().enumerate() {
+        sim.ports.audio.push_script(CaptureScript::default());
+        sim.ports.stt.push_script(behavior);
+        sim.pipeline.start().await.expect(label);
+
+        if let Some(ctrl) = sim.ports.audio.active_control() {
+            let _ = ctrl
+                .send_chunk(SimHarness::synthetic_pcm_chunk(idx as u8))
+                .await;
+            let _ = ctrl
+                .send_chunk(SimHarness::synthetic_pcm_chunk((idx + 1) as u8))
+                .await;
+        }
+
+        let stop_handle = if label.contains("disconnect") {
+            let p = sim.pipeline.clone();
+            Some(tokio::spawn(async move { p.stop().await }))
+        } else {
+            None
+        };
+        if stop_handle.is_some() {
+            tokio::time::advance(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
+        }
+
+        if use_dismiss {
+            sim.pipeline.dismiss();
+        } else {
+            sim.pipeline.abort();
+        }
+        // Drain everything emitted up to abort()/dismiss() returning.
+        let _ = sim.ports.events.drain_events();
+
+        if let Some(handle) = stop_handle {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            let _ = handle.await;
+        }
+        sim.settle(50).await;
+
+        assert!(
+            !sim.pipeline.has_retry_audio(),
+            "{label}: stale RetryAudio leaked after abort/dismiss returned"
+        );
+        let post_events = sim.ports.events.drain_events();
+        let leaked: Vec<_> = post_events
+            .into_iter()
+            .filter(|(name, payload)| {
+                (name == "pipeline:retry_available" && payload == &serde_json::json!(true))
+                    || name == "pipeline:error"
+                    || name == "stt:final"
+                    || name == "stt:partial"
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "{label}: stale STT events leaked after abort/dismiss returned: {leaked:?}"
+        );
+    }
+
+    // Confirm a clean follow-up session is completely unpolluted.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("clean session after aborts".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start clean follow-up");
+    sim.push_chunks_and_settle(2, 99).await;
+    sim.pipeline.stop().await.expect("stop clean follow-up");
+    sim.settle(50).await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows[0].raw_text, "clean session after aborts");
     sim.assert_final_invariants().await;
 }

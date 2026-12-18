@@ -2952,15 +2952,17 @@ impl PipelineHandle {
                                 .append(data);
                         }
                         if let Some(error) = capture_status.error() {
-                            if let Some(user_error) = latch_stt_task_error_if_active(
-                                abort_flag_ref.as_ref(),
-                                active_session_id_ref.as_ref(),
-                                stt_error_ref.as_ref(),
-                                stt_control.id,
-                                &error,
-                            ) {
-                                emit_event(stt_events.as_ref(), "pipeline:error", user_error);
-                            }
+                            operations_for_retry.update_if_active(&operation_for_retry, || {
+                                if let Some(user_error) = latch_stt_task_error_if_active(
+                                    abort_flag_ref.as_ref(),
+                                    active_session_id_ref.as_ref(),
+                                    stt_error_ref.as_ref(),
+                                    stt_control.id,
+                                    &error,
+                                ) {
+                                    emit_event(stt_events.as_ref(), "pipeline:error", user_error);
+                                }
+                            });
                             break;
                         }
                         match chunk {
@@ -2972,38 +2974,45 @@ impl PipelineHandle {
                                         error_code = %error.to_user_error().code,
                                         "STT send audio failed"
                                     );
-                                    if should_finalize_stt_task(
-                                        abort_flag_ref.as_ref(),
-                                        active_session_id_ref.as_ref(),
-                                        stt_control.id,
-                                    ) {
-                                        if let Some(audio) = provider.take_retry_audio() {
-                                            store_retry_audio_with_expiry(
-                                                &retry_audio_ref,
-                                                &stt_events,
-                                                audio,
-                                            );
-                                        }
-                                        if let Some(epoch) = stt_session_epoch.as_deref() {
-                                            stt_events
-                                                .emit_owned_cloud_session_invalid(&error, epoch);
-                                        }
-                                        if let Some(user_error) = latch_stt_task_error_if_active(
-                                            abort_flag_ref.as_ref(),
-                                            active_session_id_ref.as_ref(),
-                                            stt_error_ref.as_ref(),
-                                            stt_control.id,
-                                            &error,
-                                        ) {
-                                            emit_event(
-                                                stt_events.as_ref(),
-                                                "pipeline:error",
-                                                user_error,
-                                            );
-                                        }
-                                    } else {
-                                        let _ = provider.take_retry_audio();
-                                    }
+                                    let retry_audio = provider.take_retry_audio();
+                                    operations_for_retry.update_if_active(
+                                        &operation_for_retry,
+                                        || {
+                                            if should_finalize_stt_task(
+                                                abort_flag_ref.as_ref(),
+                                                active_session_id_ref.as_ref(),
+                                                stt_control.id,
+                                            ) {
+                                                if let Some(audio) = retry_audio {
+                                                    store_retry_audio_with_expiry(
+                                                        &retry_audio_ref,
+                                                        &stt_events,
+                                                        audio,
+                                                    );
+                                                }
+                                                if let Some(epoch) = stt_session_epoch.as_deref() {
+                                                    stt_events.emit_owned_cloud_session_invalid(
+                                                        &error, epoch,
+                                                    );
+                                                }
+                                                if let Some(user_error) =
+                                                    latch_stt_task_error_if_active(
+                                                        abort_flag_ref.as_ref(),
+                                                        active_session_id_ref.as_ref(),
+                                                        stt_error_ref.as_ref(),
+                                                        stt_control.id,
+                                                        &error,
+                                                    )
+                                                {
+                                                    emit_event(
+                                                        stt_events.as_ref(),
+                                                        "pipeline:error",
+                                                        user_error,
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
                                     break;
                                 }
                             }
@@ -3026,17 +3035,28 @@ impl PipelineHandle {
 
                                 match disconnect_result {
                                     Some(Ok(Some(text))) => {
-                                        if should_finalize_stt_task(
-                                            abort_flag_ref.as_ref(),
-                                            active_session_id_ref.as_ref(),
-                                            stt_control.id,
-                                        ) {
-                                            let mut acc = accumulated.lock().unwrap_or_else(|e| e.into_inner());
-                                            acc.push_str(&text);
-                                            let current = acc.clone();
-                                            drop(acc);
-                                            emit_event(stt_events.as_ref(), "stt:final", &current);
-                                        }
+                                        operations_for_retry.update_if_active(
+                                            &operation_for_retry,
+                                            || {
+                                                if should_finalize_stt_task(
+                                                    abort_flag_ref.as_ref(),
+                                                    active_session_id_ref.as_ref(),
+                                                    stt_control.id,
+                                                ) {
+                                                    let mut acc = accumulated
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    acc.push_str(&text);
+                                                    let current = acc.clone();
+                                                    drop(acc);
+                                                    emit_event(
+                                                        stt_events.as_ref(),
+                                                        "stt:final",
+                                                        &current,
+                                                    );
+                                                }
+                                            },
+                                        );
                                     }
                                     Some(Ok(None)) => {}
                                     Some(Err(e)) => {
@@ -3046,36 +3066,48 @@ impl PipelineHandle {
                                             error_code = %e.to_user_error().code,
                                             "STT disconnect failed"
                                         );
-                                        if should_finalize_stt_task(
-                                            abort_flag_ref.as_ref(),
-                                            active_session_id_ref.as_ref(),
-                                            stt_control.id,
-                                        ) {
-                                            if let Some(audio) = provider.take_retry_audio() {
-                                                store_retry_audio_with_expiry(
-                                                    &retry_audio_ref,
-                                                    &stt_events,
-                                                    audio,
-                                                );
-                                            }
-                                            if let Some(epoch) = stt_session_epoch.as_deref() {
-                                                stt_events
-                                                    .emit_owned_cloud_session_invalid(&e, epoch);
-                                            }
-                                            if let Some(user_error) = latch_stt_task_error_if_active(
-                                                abort_flag_ref.as_ref(),
-                                                active_session_id_ref.as_ref(),
-                                                stt_error_ref.as_ref(),
-                                                stt_control.id,
-                                                &e,
-                                            ) {
-                                                emit_event(
-                                                    stt_events.as_ref(),
-                                                    "pipeline:error",
-                                                    user_error,
-                                                );
-                                            }
-                                        }
+                                        let retry_audio = provider.take_retry_audio();
+                                        operations_for_retry.update_if_active(
+                                            &operation_for_retry,
+                                            || {
+                                                if should_finalize_stt_task(
+                                                    abort_flag_ref.as_ref(),
+                                                    active_session_id_ref.as_ref(),
+                                                    stt_control.id,
+                                                ) {
+                                                    if let Some(audio) = retry_audio {
+                                                        store_retry_audio_with_expiry(
+                                                            &retry_audio_ref,
+                                                            &stt_events,
+                                                            audio,
+                                                        );
+                                                    }
+                                                    if let Some(epoch) =
+                                                        stt_session_epoch.as_deref()
+                                                    {
+                                                        stt_events
+                                                            .emit_owned_cloud_session_invalid(
+                                                                &e, epoch,
+                                                            );
+                                                    }
+                                                    if let Some(user_error) =
+                                                        latch_stt_task_error_if_active(
+                                                            abort_flag_ref.as_ref(),
+                                                            active_session_id_ref.as_ref(),
+                                                            stt_error_ref.as_ref(),
+                                                            stt_control.id,
+                                                            &e,
+                                                        )
+                                                    {
+                                                        emit_event(
+                                                            stt_events.as_ref(),
+                                                            "pipeline:error",
+                                                            user_error,
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        );
                                     }
                                     None => {
                                         let _ = provider.take_retry_audio();
@@ -3089,28 +3121,33 @@ impl PipelineHandle {
                         match transcript {
                             Ok(Some(TranscriptEvent::Partial { text })) => {
                                 empty_recv_guard.reset();
-                                if should_finalize_stt_task(
-                                    abort_flag_ref.as_ref(),
-                                    active_session_id_ref.as_ref(),
-                                    stt_control.id,
-                                ) {
-                                    emit_event(stt_events.as_ref(), "stt:partial", &text);
-                                }
+                                operations_for_retry.update_if_active(&operation_for_retry, || {
+                                    if should_finalize_stt_task(
+                                        abort_flag_ref.as_ref(),
+                                        active_session_id_ref.as_ref(),
+                                        stt_control.id,
+                                    ) {
+                                        emit_event(stt_events.as_ref(), "stt:partial", &text);
+                                    }
+                                });
                             }
                             Ok(Some(TranscriptEvent::Final { text, .. })) => {
                                 empty_recv_guard.reset();
-                                if should_finalize_stt_task(
-                                    abort_flag_ref.as_ref(),
-                                    active_session_id_ref.as_ref(),
-                                    stt_control.id,
-                                ) {
-                                    let mut acc = accumulated.lock().unwrap_or_else(|e| e.into_inner());
-                                    acc.push_str(&text);
-                                    acc.push(' ');
-                                    let current = acc.clone();
-                                    drop(acc);
-                                    emit_event(stt_events.as_ref(), "stt:final", &current);
-                                }
+                                operations_for_retry.update_if_active(&operation_for_retry, || {
+                                    if should_finalize_stt_task(
+                                        abort_flag_ref.as_ref(),
+                                        active_session_id_ref.as_ref(),
+                                        stt_control.id,
+                                    ) {
+                                        let mut acc =
+                                            accumulated.lock().unwrap_or_else(|e| e.into_inner());
+                                        acc.push_str(&text);
+                                        acc.push(' ');
+                                        let current = acc.clone();
+                                        drop(acc);
+                                        emit_event(stt_events.as_ref(), "stt:final", &current);
+                                    }
+                                });
                             }
                             Ok(Some(
                                 TranscriptEvent::SpeechStarted | TranscriptEvent::SpeechEnded,
@@ -3136,34 +3173,35 @@ impl PipelineHandle {
                                     error_code = %error.to_user_error().code,
                                     "STT provider reported an error"
                                 );
-                                if should_finalize_stt_task(
-                                    abort_flag_ref.as_ref(),
-                                    active_session_id_ref.as_ref(),
-                                    stt_control.id,
-                                ) {
-                                    if let Some(audio) = provider.take_retry_audio() {
-                                        store_retry_audio_with_expiry(
-                                            &retry_audio_ref,
-                                            &stt_events,
-                                            audio,
-                                        );
-                                    }
-                                    if let Some(user_error) = latch_stt_task_error_if_active(
+                                let retry_audio = provider.take_retry_audio();
+                                operations_for_retry.update_if_active(&operation_for_retry, || {
+                                    if should_finalize_stt_task(
                                         abort_flag_ref.as_ref(),
                                         active_session_id_ref.as_ref(),
-                                        stt_error_ref.as_ref(),
                                         stt_control.id,
-                                        &error,
                                     ) {
-                                        emit_event(
-                                            stt_events.as_ref(),
-                                            "pipeline:error",
-                                            user_error,
-                                        );
+                                        if let Some(audio) = retry_audio {
+                                            store_retry_audio_with_expiry(
+                                                &retry_audio_ref,
+                                                &stt_events,
+                                                audio,
+                                            );
+                                        }
+                                        if let Some(user_error) = latch_stt_task_error_if_active(
+                                            abort_flag_ref.as_ref(),
+                                            active_session_id_ref.as_ref(),
+                                            stt_error_ref.as_ref(),
+                                            stt_control.id,
+                                            &error,
+                                        ) {
+                                            emit_event(
+                                                stt_events.as_ref(),
+                                                "pipeline:error",
+                                                user_error,
+                                            );
+                                        }
                                     }
-                                } else {
-                                    let _ = provider.take_retry_audio();
-                                }
+                                });
                                 // Break out of the loop — STT has failed, no point
                                 // continuing. Without break, the loop keeps running
                                 // and the pipeline stays stuck in Recording forever.
@@ -3176,37 +3214,38 @@ impl PipelineHandle {
                                     error_code = %e.to_user_error().code,
                                     "STT receive failed"
                                 );
-                                if should_finalize_stt_task(
-                                    abort_flag_ref.as_ref(),
-                                    active_session_id_ref.as_ref(),
-                                    stt_control.id,
-                                ) {
-                                    if let Some(audio) = provider.take_retry_audio() {
-                                        store_retry_audio_with_expiry(
-                                            &retry_audio_ref,
-                                            &stt_events,
-                                            audio,
-                                        );
-                                    }
-                                    if let Some(epoch) = stt_session_epoch.as_deref() {
-                                        stt_events.emit_owned_cloud_session_invalid(&e, epoch);
-                                    }
-                                    if let Some(user_error) = latch_stt_task_error_if_active(
+                                let retry_audio = provider.take_retry_audio();
+                                operations_for_retry.update_if_active(&operation_for_retry, || {
+                                    if should_finalize_stt_task(
                                         abort_flag_ref.as_ref(),
                                         active_session_id_ref.as_ref(),
-                                        stt_error_ref.as_ref(),
                                         stt_control.id,
-                                        &e,
                                     ) {
-                                        emit_event(
-                                            stt_events.as_ref(),
-                                            "pipeline:error",
-                                            user_error,
-                                        );
+                                        if let Some(audio) = retry_audio {
+                                            store_retry_audio_with_expiry(
+                                                &retry_audio_ref,
+                                                &stt_events,
+                                                audio,
+                                            );
+                                        }
+                                        if let Some(epoch) = stt_session_epoch.as_deref() {
+                                            stt_events.emit_owned_cloud_session_invalid(&e, epoch);
+                                        }
+                                        if let Some(user_error) = latch_stt_task_error_if_active(
+                                            abort_flag_ref.as_ref(),
+                                            active_session_id_ref.as_ref(),
+                                            stt_error_ref.as_ref(),
+                                            stt_control.id,
+                                            &e,
+                                        ) {
+                                            emit_event(
+                                                stt_events.as_ref(),
+                                                "pipeline:error",
+                                                user_error,
+                                            );
+                                        }
                                     }
-                                } else {
-                                    let _ = provider.take_retry_audio();
-                                }
+                                });
                                 break;
                             }
                         }
@@ -3229,14 +3268,21 @@ impl PipelineHandle {
                 )
                 .await;
                 if let Some(audio) = provider.take_retry_audio() {
-                    let published =
-                        operations_for_retry.update_if_active(&operation_for_retry, || {
+                    let mut stored = false;
+                    operations_for_retry.update_if_active(&operation_for_retry, || {
+                        if should_finalize_stt_task(
+                            abort_flag_ref.as_ref(),
+                            active_session_id_ref.as_ref(),
+                            stt_control.id,
+                        ) {
                             *retry_audio_ref
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner()) = Some(audio);
                             emit_event(stt_events.as_ref(), "pipeline:retry_available", true);
-                        });
-                    if published {
+                            stored = true;
+                        }
+                    });
+                    if stored {
                         let retry_cache = retry_audio_ref.clone();
                         let retry_events = stt_events.clone();
                         tokio::spawn(async move {
@@ -3255,15 +3301,17 @@ impl PipelineHandle {
                         });
                     }
                 }
-                if let Some(user_error) = latch_stt_task_error_if_active(
-                    abort_flag_ref.as_ref(),
-                    active_session_id_ref.as_ref(),
-                    stt_error_ref.as_ref(),
-                    stt_control.id,
-                    &error,
-                ) {
-                    emit_event(stt_events.as_ref(), "pipeline:error", user_error);
-                }
+                operations_for_retry.update_if_active(&operation_for_retry, || {
+                    if let Some(user_error) = latch_stt_task_error_if_active(
+                        abort_flag_ref.as_ref(),
+                        active_session_id_ref.as_ref(),
+                        stt_error_ref.as_ref(),
+                        stt_control.id,
+                        &error,
+                    ) {
+                        emit_event(stt_events.as_ref(), "pipeline:error", user_error);
+                    }
+                });
             }
             if !disconnected {
                 cleanup_stt_provider_best_effort(provider.as_mut(), STT_CLEANUP_DISCONNECT_TIMEOUT)
@@ -3678,6 +3726,7 @@ impl PipelineHandle {
                 if let Some(control) = &stt_control {
                     self.clear_stt_session(control.id);
                 }
+                self.finish_operation(&operation);
                 return Ok(());
             }
         };
@@ -3886,8 +3935,9 @@ impl PipelineHandle {
                     .is_ok()
                 {
                     control.abort.notify_one();
-                    self.ports.emit("pipeline:error", error.to_user_error());
-                    self.finish_operation(operation);
+                    self.operations.update_if_active(operation, || {
+                        self.ports.emit("pipeline:error", error.to_user_error());
+                    });
                     return Ok(SttWaitOutcome::TimedOut);
                 }
                 return Ok(SttWaitOutcome::Interrupted);
@@ -3903,7 +3953,6 @@ impl PipelineHandle {
                 return Ok(SttWaitOutcome::Interrupted);
             }
             if take_matching_stt_error(&self.stt_error, control.id).is_some() {
-                self.finish_operation(operation);
                 return Ok(SttWaitOutcome::Interrupted);
             }
         } else {
@@ -3925,20 +3974,22 @@ impl PipelineHandle {
         if raw_text.is_empty() {
             let outcome = empty_recognition_outcome(heard_audio);
             if outcome == SttWaitOutcome::RecognitionEmpty {
-                self.ports.emit(
-                    "pipeline:error",
-                    crate::error::UserError {
-                        code: "stt_empty_result".into(),
-                        details: None,
-                        retry_count: 0,
-                    },
-                );
+                self.operations.update_if_active(operation, || {
+                    self.ports.emit(
+                        "pipeline:error",
+                        crate::error::UserError {
+                            code: "stt_empty_result".into(),
+                            details: None,
+                            retry_count: 0,
+                        },
+                    );
+                });
                 tracing::warn!("Speech recognition completed without text despite captured audio");
-                self.finish_operation(operation);
                 return Ok(outcome);
             }
-            self.ports.emit("pipeline:error", no_speech_user_error());
-            self.finish_operation(operation);
+            self.operations.update_if_active(operation, || {
+                self.ports.emit("pipeline:error", no_speech_user_error());
+            });
             return Ok(SttWaitOutcome::NoSpeech);
         }
 
