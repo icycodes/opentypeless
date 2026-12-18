@@ -459,6 +459,7 @@ struct SimPipelinePorts {
     synced_ids: Mutex<Vec<i64>>,
     start_origin: tokio::time::Instant,
     virtual_epoch_counter: AtomicU64,
+    dictionary_delay_ms: AtomicU64,
 }
 
 impl SimPipelinePorts {
@@ -485,6 +486,7 @@ impl SimPipelinePorts {
             synced_ids: Mutex::new(Vec::new()),
             start_origin,
             virtual_epoch_counter: AtomicU64::new(1),
+            dictionary_delay_ms: AtomicU64::new(0),
         }
     }
 
@@ -526,6 +528,10 @@ impl PipelinePorts for SimPipelinePorts {
     }
 
     async fn dictionary_words(&self) -> Vec<String> {
+        let delay_ms = self.dictionary_delay_ms.load(Ordering::SeqCst);
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         Vec::new()
     }
 
@@ -1753,5 +1759,248 @@ async fn save_recording_only_history_skips_history_changed_when_no_row_persisted
     );
     sim.record_step("privacy_disabled_dismiss", PipelineState::Recording)
         .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_history_transcription_clears_operation_on_completion_error_cancel_and_drop() {
+    let mut sim = SimHarness::new(1701);
+
+    // Seed a dismissed take with saved WAV audio in SQLite.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior::default());
+    sim.pipeline.start().await.expect("start take");
+    sim.push_chunks_and_settle(2, 71).await;
+    sim.pipeline.dismiss();
+    sim.settle(50).await;
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 1);
+    let history_id = rows[0].id;
+
+    // 1. Error path (empty recognition) must clear history_retry_operation and return to Idle.
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Empty,
+        ..ScriptedSttBehavior::default()
+    });
+    let err = sim
+        .pipeline
+        .retry_history_transcription(history_id)
+        .await
+        .expect_err("empty speech must error");
+    assert!(err.to_string().contains("No speech detected"));
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+    assert!(
+        !sim.pipeline.cancel_history_retry(),
+        "stale history_retry_operation left behind after error"
+    );
+
+    // 2. Dropping the future mid-recognize_history_audio must restore Idle and clear operation.
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_delay_ms: 500,
+        disconnect_mode: SttDisconnectMode::Text("dropped retry".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    let drop_pipeline = sim.pipeline.clone();
+    let drop_task =
+        tokio::spawn(async move { drop_pipeline.retry_history_transcription(history_id).await });
+    tokio::time::advance(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Transcribing);
+    drop_task.abort();
+    let _ = drop_task.await;
+    assert_eq!(
+        sim.pipeline.current_state(),
+        PipelineState::Idle,
+        "dropping retry_history_transcription mid-recognition must restore Idle"
+    );
+    assert!(
+        !sim.pipeline.cancel_history_retry(),
+        "dropping retry_history_transcription must clear history_retry_operation"
+    );
+
+    // 3. Cancellation during recognize_history_audio must allow immediate start() without
+    //    hitting pipeline_lock ("Another voice operation is busy").
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_delay_ms: 500,
+        disconnect_mode: SttDisconnectMode::Text("cancelled retry".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    let cancel_pipeline = sim.pipeline.clone();
+    let cancel_task = tokio::spawn(async move {
+        cancel_pipeline
+            .retry_history_transcription(history_id)
+            .await
+    });
+    tokio::time::advance(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Transcribing);
+
+    assert!(
+        sim.pipeline.cancel_history_retry(),
+        "cancel_history_retry must cancel active recognize_history_audio"
+    );
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+
+    // Immediate start() right after cancel_history_retry() must succeed!
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("recording after cancel".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline
+        .start()
+        .await
+        .expect("immediate start() after cancel_history_retry() must not fail pipeline_lock");
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Recording);
+
+    let cancel_err = cancel_task
+        .await
+        .expect("cancel task join")
+        .expect_err("cancelled retry must return Err");
+    assert!(cancel_err.to_string().contains("cancelled"));
+
+    // Finish the new recording cleanly.
+    sim.push_chunks_and_settle(2, 72).await;
+    sim.pipeline.stop().await.expect("stop recording");
+    sim.settle(50).await;
+
+    // 4. Normal completion must also clear history_retry_operation.
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("recovered history text".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    let text = sim
+        .pipeline
+        .retry_history_transcription(history_id)
+        .await
+        .expect("retry_history_transcription ok");
+    assert_eq!(text, "recovered history text");
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+    assert!(
+        !sim.pipeline.cancel_history_retry(),
+        "stale history_retry_operation left behind after completion"
+    );
+
+    sim.record_step("retry_history_lifecycle", PipelineState::Idle)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recover_unfinished_take_remains_cancellable_after_recognition_and_allows_immediate_start()
+{
+    let mut sim = SimHarness::new(1702);
+
+    // Seed a dismissed take with saved audio.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior::default());
+    sim.pipeline.start().await.expect("start take");
+    sim.push_chunks_and_settle(2, 81).await;
+    sim.pipeline.dismiss();
+    sim.settle(50).await;
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 1);
+    let history_id = rows[0].id;
+    sim.ports.clipboard.lock().unwrap().clear();
+
+    // Pause during post-recognition recovery (dictionary_words -> polish_text / output_text).
+    sim.ports.dictionary_delay_ms.store(100, Ordering::SeqCst);
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("should not be delivered".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+
+    let recover_pipeline = sim.pipeline.clone();
+    let recover_task =
+        tokio::spawn(async move { recover_pipeline.recover_unfinished_take(history_id).await });
+
+    // Wait until recognition finishes and stt:final is emitted, while recovery is still in flight.
+    tokio::time::advance(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
+    let mid_events = sim.ports.events.drain_events();
+    assert!(
+        mid_events.iter().any(|(name, _)| name == "stt:final"),
+        "expected stt:final before post-recognition cancellation; events={mid_events:?}"
+    );
+
+    // Cancel recovery AFTER recognize_history_audio has already returned!
+    assert!(
+        sim.pipeline.cancel_history_retry(),
+        "history_retry_operation must stay registered across post-recognition recovery"
+    );
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+
+    // Immediate start() right after cancel_history_retry() must succeed!
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("new recording after recovery cancel".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline
+        .start()
+        .await
+        .expect("immediate start() after cancelling recovery must succeed");
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Recording);
+
+    // Let the cancelled recovery task unwind and finish.
+    tokio::time::advance(Duration::from_millis(120)).await;
+    let recover_err = recover_task
+        .await
+        .expect("recover task join")
+        .expect_err("cancelled recovery must return Err");
+    assert!(recover_err.to_string().contains("cancelled"));
+
+    // Cancelled recovery must NOT have delivered text to clipboard or mutated the dismissed row.
+    assert!(
+        sim.ports.clipboard.lock().unwrap().is_empty(),
+        "cancelled recovery must not deliver text"
+    );
+    let dismissed_entry = sim
+        .ports
+        .history
+        .get(history_id)
+        .await
+        .expect("get history")
+        .expect("history row");
+    assert_eq!(
+        dismissed_entry.output_status.as_deref(),
+        Some(storage::HISTORY_STATUS_DISMISSED),
+        "cancelled recovery must leave the dismissed row unchanged"
+    );
+
+    // Finish the new recording cleanly.
+    sim.ports.dictionary_delay_ms.store(0, Ordering::SeqCst);
+    sim.push_chunks_and_settle(2, 82).await;
+    sim.pipeline.stop().await.expect("stop new recording");
+    sim.settle(50).await;
+
+    // Now run recover_unfinished_take to completion and verify clean exit + cleared operation.
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("recovered take cleanly".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline
+        .recover_unfinished_take(history_id)
+        .await
+        .expect("recover_unfinished_take ok");
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+    assert!(
+        !sim.pipeline.cancel_history_retry(),
+        "completed recovery must clear history_retry_operation"
+    );
+    let recovered_entry = sim
+        .ports
+        .history
+        .get(history_id)
+        .await
+        .expect("get history")
+        .expect("history row");
+    assert_eq!(recovered_entry.raw_text, "recovered take cleanly");
+
+    sim.record_step(
+        "recover_unfinished_take_cancel_and_complete",
+        PipelineState::Idle,
+    )
+    .await;
     sim.assert_final_invariants().await;
 }

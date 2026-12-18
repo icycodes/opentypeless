@@ -1837,14 +1837,49 @@ impl PipelineHandle {
 
     /// Recognizes a saved History recording with the configured file-based provider. The
     /// returned operation owns the pipeline in Transcribing; `None` text means it was cancelled.
+    fn clear_history_retry_operation(&self, operation: &VoiceOperationToken) {
+        let mut slot = self
+            .history_retry_operation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.abort_flag(), &operation.abort_flag()))
+        {
+            *slot = None;
+        }
+    }
+
+    fn begin_history_retry_operation(
+        &self,
+    ) -> Result<(VoiceOperationToken, OnDrop<impl FnOnce()>)> {
+        let operation = self
+            .begin_operation(PipelineState::Transcribing)
+            .ok_or_else(|| anyhow::anyhow!("Pipeline is busy"))?;
+        *self
+            .history_retry_operation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(operation.clone());
+        let pipeline = self.clone();
+        let cleanup_operation = operation.clone();
+        let guard = OnDrop::new(move || {
+            pipeline.clear_history_retry_operation(&cleanup_operation);
+            if pipeline.operations.cancel(&cleanup_operation, || {
+                pipeline.clear_learning_owner();
+                pipeline.publish_state(PipelineState::Idle);
+            }) {
+                pipeline.refresh_tray_state();
+            }
+        });
+        Ok((operation, guard))
+    }
+
     async fn recognize_history_audio(
         &self,
         id: i64,
         config: &storage::AppConfig,
-    ) -> Result<(
-        VoiceOperationToken,
-        Option<Result<Option<String>, crate::error::AppError>>,
-    )> {
+        operation: &VoiceOperationToken,
+    ) -> Result<Option<Result<Option<String>, crate::error::AppError>>> {
         let provider_name = config.stt_provider.as_str();
         anyhow::ensure!(
             supports_archived_audio_recognition(provider_name),
@@ -1858,6 +1893,9 @@ impl PipelineHandle {
             .read_audio(id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("No saved recording for this entry"))?;
+        if operation.is_cancelled() {
+            return Ok(None);
+        }
         let pcm = crate::audio::archive::decode_archive_wav(&audio).map_err(anyhow::Error::msg)?;
         let custom = if provider_name == stt::config::CUSTOM_WHISPER_PROVIDER {
             Some(
@@ -1884,13 +1922,9 @@ impl PipelineHandle {
             language: (config.stt_language != "multi").then(|| config.stt_language.clone()),
             ..SttConfig::default()
         };
-        let operation = self
-            .begin_operation(PipelineState::Transcribing)
-            .ok_or_else(|| anyhow::anyhow!("Pipeline is busy"))?;
-        *self
-            .history_retry_operation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(operation.clone());
+        if operation.is_cancelled() {
+            return Ok(None);
+        }
         let recognition =
             crate::retry_audio::cancellable_retry(operation.cancel_receiver(), async {
                 provider.connect(&stt_config).await?;
@@ -1898,21 +1932,26 @@ impl PipelineHandle {
                 provider.disconnect().await
             })
             .await;
-        let recognition = recognition.filter(|_| !operation.is_cancelled());
-        Ok((operation, recognition))
+        Ok(recognition.filter(|_| !operation.is_cancelled()))
     }
 
     pub async fn retry_history_transcription(&self, id: i64) -> Result<String> {
-        let _guard = self
+        let guard = self
             .pipeline_lock
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Another voice operation is busy"))?;
         self.ensure_voice_idle()?;
         let config = self.ports.config().load().await?;
-        let (operation, recognition) = self.recognize_history_audio(id, &config).await?;
-        let _idle_on_drop = self.idle_when_dropped(&operation);
+        let (operation, _history_retry_guard) = self.begin_history_retry_operation()?;
+        drop(guard);
+        let recognition = self
+            .recognize_history_audio(id, &config, &operation)
+            .await?;
         let result = match recognition {
             Some(Ok(Some(text))) if !text.trim().is_empty() => {
+                if operation.is_cancelled() {
+                    return Err(anyhow::anyhow!("History retry cancelled"));
+                }
                 self.ports.clipboard_write(&text).map(|_| text)
             }
             Some(Ok(_)) => Err(anyhow::anyhow!("No speech detected")),
@@ -1920,6 +1959,9 @@ impl PipelineHandle {
             None => return Err(anyhow::anyhow!("History retry cancelled")),
         };
         if let Ok(text) = &result {
+            if operation.is_cancelled() {
+                return Err(anyhow::anyhow!("History retry cancelled"));
+            }
             if let Some(history) = self.ports.history_store() {
                 match history.complete_recovered(id, text.trim()).await {
                     Ok(true) => {
@@ -1943,12 +1985,13 @@ impl PipelineHandle {
                 }
             }
         }
+        self.clear_history_retry_operation(&operation);
         self.finish_operation(&operation);
         result
     }
 
     pub async fn recover_unfinished_take(&self, id: i64) -> Result<()> {
-        let _guard = self.try_voice_start_guard().map_err(anyhow::Error::msg)?;
+        let guard = self.try_voice_start_guard().map_err(anyhow::Error::msg)?;
         self.ensure_voice_idle()?;
         let history = self
             .ports
@@ -1987,19 +2030,20 @@ impl PipelineHandle {
                 detector.snapshot_for_recording_enabled(config.context_adaptation_enabled)
             })
             .unwrap_or_else(default_recording_context);
-        let (operation, recognition) = self.recognize_history_audio(id, &config).await?;
-        let _idle_on_drop = self.idle_when_dropped(&operation);
-        self.history_retry_operation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        let (operation, _history_retry_guard) = self.begin_history_retry_operation()?;
+        drop(guard);
+        let recognition = self
+            .recognize_history_audio(id, &config, &operation)
+            .await?;
         let raw_text = match recognition {
             Some(Ok(Some(text))) if !text.trim().is_empty() => text.trim().to_string(),
             Some(Ok(_)) => {
+                self.clear_history_retry_operation(&operation);
                 self.finish_operation(&operation);
                 anyhow::bail!("No speech detected");
             }
             Some(Err(error)) => {
+                self.clear_history_retry_operation(&operation);
                 self.finish_operation(&operation);
                 return Err(anyhow::anyhow!(error));
             }
@@ -2009,6 +2053,9 @@ impl PipelineHandle {
 
         let dictionary_words = self.ports.dictionary_words().await;
         let correction_rules = self.ports.enabled_correction_rules().await;
+        if operation.is_cancelled() {
+            anyhow::bail!("History retry cancelled");
+        }
         let cloud_session = self.ports.cloud_session();
         let session_epoch =
             (config.llm_provider == "cloud").then(|| cloud_session.session_epoch.clone());
@@ -2067,6 +2114,7 @@ impl PipelineHandle {
             // The in-memory "retry and copy" audio belongs to the same failure.
             self.clear_retry_audio();
         }
+        self.clear_history_retry_operation(&operation);
         self.finish_operation(&operation);
         Ok(())
     }
@@ -5176,7 +5224,8 @@ impl PipelineHandle {
             )
             .await
             .map(|res| res.map_err(anyhow::Error::msg)),
-            None => Some(self.ports.deliver_text(text, effective_strategy)),
+            None => (!operation.is_cancelled())
+                .then(|| self.ports.deliver_text(text, effective_strategy)),
         };
         let Some(output_result) = output_result.filter(|_| !operation.is_cancelled()) else {
             anyhow::bail!("Voice operation was cancelled during output");
