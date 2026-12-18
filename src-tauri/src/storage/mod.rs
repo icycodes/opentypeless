@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri_plugin_store::StoreExt;
 use unicode_normalization::UnicodeNormalization;
 
@@ -2306,7 +2306,7 @@ pub struct HistoryTextSnapshot {
 }
 
 pub struct HistoryStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     local_identity_available: bool,
     backup_restore_active: std::sync::atomic::AtomicBool,
 }
@@ -3485,7 +3485,7 @@ impl HistoryStore {
             }
         };
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             local_identity_available,
             backup_restore_active: std::sync::atomic::AtomicBool::new(false),
         })
@@ -3795,24 +3795,29 @@ impl HistoryStore {
     }
 
     pub async fn read_audio(&self, id: i64) -> Result<Option<Vec<u8>>> {
-        use rusqlite::OptionalExtension;
-        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
-        let recording: Option<Option<Vec<u8>>> = conn
-            .query_row(
-                "SELECT CASE WHEN length(wav) BETWEEN 44 AND ?2 THEN wav ELSE NULL END
-                 FROM history_audio WHERE history_id = ?1",
-                rusqlite::params![id, crate::audio::archive::MAX_ARCHIVE_BYTES as i64],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(recording) = recording else {
-            return Ok(None);
-        };
-        let audio =
-            recording.ok_or_else(|| anyhow::anyhow!("Invalid or oversized history recording"))?;
-        crate::audio::archive::decode_archive_wav(&audio)
-            .map_err(|_| anyhow::anyhow!("Invalid or oversized history recording"))?;
-        Ok(Some(audio))
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            use rusqlite::OptionalExtension;
+            let conn = conn.lock().unwrap_or_else(|error| error.into_inner());
+            let recording: Option<Option<Vec<u8>>> = conn
+                .query_row(
+                    "SELECT CASE WHEN length(wav) BETWEEN 44 AND ?2 THEN wav ELSE NULL END
+                     FROM history_audio WHERE history_id = ?1",
+                    rusqlite::params![id, crate::audio::archive::MAX_ARCHIVE_BYTES as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(recording) = recording else {
+                return Ok(None);
+            };
+            let audio = recording
+                .ok_or_else(|| anyhow::anyhow!("Invalid or oversized history recording"))?;
+            crate::audio::archive::decode_archive_wav(&audio)
+                .map_err(|_| anyhow::anyhow!("Invalid or oversized history recording"))?;
+            Ok(Some(audio))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("History audio read task failed: {error}"))?
     }
 
     pub async fn prune_with_policy(
@@ -4039,15 +4044,21 @@ impl HistoryStore {
     /// Replaces a recovered row's text after a successful retry, so it becomes an ordinary
     /// transcript. Only recording-only rows are updated; finished transcripts are never rewritten.
     pub async fn complete_recovered(&self, id: i64, text: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(conn.execute(
-            &format!(
-                "UPDATE history SET raw_text = ?1, polished_text = '', output_status = NULL,
-                 output_error = NULL
-                 WHERE id = ?2 AND output_status IN {RECORDING_ONLY_STATUSES_SQL}"
-            ),
-            rusqlite::params![text, id],
-        )? > 0)
+        let conn = Arc::clone(&self.conn);
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(conn.execute(
+                &format!(
+                    "UPDATE history SET raw_text = ?1, polished_text = '', output_status = NULL,
+                     output_error = NULL
+                     WHERE id = ?2 AND output_status IN {RECORDING_ONLY_STATUSES_SQL}"
+                ),
+                rusqlite::params![text, id],
+            )? > 0)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("History recovery update task failed: {error}"))?
     }
 
     /// Fills a cancelled or failed take with the result of recovering it; false once it was
@@ -4060,21 +4071,30 @@ impl HistoryStore {
         output_status: Option<&str>,
         output_error: Option<&str>,
     ) -> Result<bool> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(conn.execute(
-            "UPDATE history SET raw_text = ?1, polished_text = ?2, output_status = ?3,
-             output_error = ?4
-             WHERE id = ?5 AND output_status IN (?6, ?7)",
-            rusqlite::params![
-                raw_text,
-                polished_text,
-                output_status,
-                output_error,
-                id,
-                HISTORY_STATUS_DISMISSED,
-                HISTORY_STATUS_RECOGNITION_FAILED
-            ],
-        )? > 0)
+        let conn = Arc::clone(&self.conn);
+        let raw_text = raw_text.to_string();
+        let polished_text = polished_text.to_string();
+        let output_status = output_status.map(str::to_string);
+        let output_error = output_error.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(conn.execute(
+                "UPDATE history SET raw_text = ?1, polished_text = ?2, output_status = ?3,
+                 output_error = ?4
+                 WHERE id = ?5 AND output_status IN (?6, ?7)",
+                rusqlite::params![
+                    raw_text,
+                    polished_text,
+                    output_status,
+                    output_error,
+                    id,
+                    HISTORY_STATUS_DISMISSED,
+                    HISTORY_STATUS_RECOGNITION_FAILED
+                ],
+            )? > 0)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("History unfinished take update task failed: {error}"))?
     }
 
     pub async fn delete(&self, id: i64) -> Result<bool> {

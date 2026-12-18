@@ -460,6 +460,7 @@ struct SimPipelinePorts {
     start_origin: tokio::time::Instant,
     virtual_epoch_counter: AtomicU64,
     dictionary_delay_ms: AtomicU64,
+    in_flight_bg_tasks: Arc<AtomicUsize>,
 }
 
 impl SimPipelinePorts {
@@ -487,6 +488,7 @@ impl SimPipelinePorts {
             start_origin,
             virtual_epoch_counter: AtomicU64::new(1),
             dictionary_delay_ms: AtomicU64::new(0),
+            in_flight_bg_tasks: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -595,7 +597,18 @@ impl PipelinePorts for SimPipelinePorts {
     }
 
     fn spawn_background(&self, fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
-        tokio::spawn(fut);
+        struct BgTaskGuard(Arc<AtomicUsize>);
+        impl Drop for BgTaskGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let counter = Arc::clone(&self.in_flight_bg_tasks);
+        counter.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let _guard = BgTaskGuard(counter);
+            fut.await;
+        });
     }
 
     fn on_state_changed(&self, _new_state: PipelineState) {}
@@ -647,6 +660,39 @@ impl SimHarness {
         }
         for _ in 0..8 {
             tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait for any in-flight `spawn_blocking` SQLite tasks to finish on the OS thread pool
+    /// without advancing Tokio's paused virtual clock.
+    async fn wait_for_idle(&self) {
+        for _ in 0..200 {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            if self.pipeline.current_state() == PipelineState::Idle
+                && self.pipeline.is_pipeline_lock_free()
+                && self.ports.in_flight_bg_tasks.load(Ordering::SeqCst) == 0
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait for `read_audio` (`spawn_blocking`) to finish and `stt_factory.create()` to consume
+    /// its queued script while the pipeline is in `Transcribing`.
+    async fn wait_for_transcribing_stt_call(&self, min_calls: usize) {
+        for _ in 0..200 {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            if self.pipeline.current_state() == PipelineState::Transcribing
+                && self.ports.stt.call_count() >= min_calls
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -907,6 +953,7 @@ impl SimHarness {
                         ctrl.close_audio();
                     }
                     self.settle(150).await;
+                    self.wait_for_idle().await;
                     self.record_step("capture_error_injected", b2).await;
                 }
 
@@ -920,6 +967,7 @@ impl SimHarness {
                     let b2 = self.pipeline.current_state();
                     self.pipeline.dismiss();
                     self.settle(100).await;
+                    self.wait_for_idle().await;
                     self.record_step("dismiss_recording", b2).await;
 
                     // Optionally recover the dismissed take from SQLite
@@ -1000,6 +1048,7 @@ impl SimHarness {
         }
 
         self.settle(100).await;
+        self.wait_for_idle().await;
         self.assert_final_invariants().await;
         self.maybe_write_trace_file();
     }
@@ -1091,6 +1140,7 @@ async fn recording_deadline_auto_stops_deterministically_on_paused_clock() {
     // Advance virtual time past the provider recording limit (default openai-whisper is 600s)
     tokio::time::advance(Duration::from_secs(605)).await;
     sim.settle(50).await;
+    sim.wait_for_idle().await;
     sim.record_step("after_deadline", PipelineState::Recording)
         .await;
     assert!(
@@ -1553,6 +1603,7 @@ async fn dismiss_at_recording_boundary_never_misses_archive_and_abort_never_orph
     }
     start_task.await.expect("start join").expect("start ok");
     sim.settle(50).await;
+    sim.wait_for_idle().await;
 
     let rows = sim.ports.history.list(20, 0).await.expect("list history");
     assert_eq!(
@@ -1622,6 +1673,7 @@ async fn dismiss_drains_queued_and_post_stop_flushed_chunks_into_history_wav() {
     assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
     flush_task.await.expect("flush task join");
     sim.settle(50).await;
+    sim.wait_for_idle().await;
 
     let rows = sim.ports.history.list(20, 0).await.expect("list history");
     assert_eq!(rows.len(), 1);
@@ -1690,6 +1742,7 @@ async fn capture_error_retains_final_chunk_and_interrupted_tail_in_retry_audio()
 
     tail_task.await.expect("tail task join");
     sim.settle(50).await;
+    sim.wait_for_idle().await;
 
     let mut expected = Vec::new();
     expected.extend_from_slice(&chunk1);
@@ -1742,6 +1795,7 @@ async fn save_recording_only_history_skips_history_changed_when_no_row_persisted
 
     sim.pipeline.dismiss();
     sim.settle(50).await;
+    sim.wait_for_idle().await;
 
     let events = sim.ports.events.drain_events();
     assert!(
@@ -1773,6 +1827,7 @@ async fn retry_history_transcription_clears_operation_on_completion_error_cancel
     sim.push_chunks_and_settle(2, 71).await;
     sim.pipeline.dismiss();
     sim.settle(50).await;
+    sim.wait_for_idle().await;
     let rows = sim.ports.history.list(20, 0).await.expect("list history");
     assert_eq!(rows.len(), 1);
     let history_id = rows[0].id;
@@ -1800,9 +1855,11 @@ async fn retry_history_transcription_clears_operation_on_completion_error_cancel
         disconnect_mode: SttDisconnectMode::Text("dropped retry".to_string()),
         ..ScriptedSttBehavior::default()
     });
+    let prev_calls = sim.ports.stt.call_count();
     let drop_pipeline = sim.pipeline.clone();
     let drop_task =
         tokio::spawn(async move { drop_pipeline.retry_history_transcription(history_id).await });
+    sim.wait_for_transcribing_stt_call(prev_calls + 1).await;
     tokio::time::advance(Duration::from_millis(20)).await;
     tokio::task::yield_now().await;
     assert_eq!(sim.pipeline.current_state(), PipelineState::Transcribing);
@@ -1825,12 +1882,14 @@ async fn retry_history_transcription_clears_operation_on_completion_error_cancel
         disconnect_mode: SttDisconnectMode::Text("cancelled retry".to_string()),
         ..ScriptedSttBehavior::default()
     });
+    let prev_calls = sim.ports.stt.call_count();
     let cancel_pipeline = sim.pipeline.clone();
     let cancel_task = tokio::spawn(async move {
         cancel_pipeline
             .retry_history_transcription(history_id)
             .await
     });
+    sim.wait_for_transcribing_stt_call(prev_calls + 1).await;
     tokio::time::advance(Duration::from_millis(20)).await;
     tokio::task::yield_now().await;
     assert_eq!(sim.pipeline.current_state(), PipelineState::Transcribing);
@@ -1898,6 +1957,7 @@ async fn recover_unfinished_take_remains_cancellable_after_recognition_and_allow
     sim.push_chunks_and_settle(2, 81).await;
     sim.pipeline.dismiss();
     sim.settle(50).await;
+    sim.wait_for_idle().await;
     let rows = sim.ports.history.list(20, 0).await.expect("list history");
     assert_eq!(rows.len(), 1);
     let history_id = rows[0].id;
@@ -1915,9 +1975,15 @@ async fn recover_unfinished_take_remains_cancellable_after_recognition_and_allow
         tokio::spawn(async move { recover_pipeline.recover_unfinished_take(history_id).await });
 
     // Wait until recognition finishes and stt:final is emitted, while recovery is still in flight.
-    tokio::time::advance(Duration::from_millis(20)).await;
-    tokio::task::yield_now().await;
-    let mid_events = sim.ports.events.drain_events();
+    let mut mid_events = Vec::new();
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        mid_events.extend(sim.ports.events.drain_events());
+        if mid_events.iter().any(|(name, _)| name == "stt:final") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(
         mid_events.iter().any(|(name, _)| name == "stt:final"),
         "expected stt:final before post-recognition cancellation; events={mid_events:?}"

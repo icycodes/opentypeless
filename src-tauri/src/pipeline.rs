@@ -4965,21 +4965,30 @@ impl PipelineHandle {
             citations: None,
             citation_supports: None,
         };
-        let history = self.ports.history_store()?;
-        match self
-            .ports
-            .config()
-            .with_current_history_privacy(|current_privacy| {
-                let Some((policy, audio)) = prepare_history_retention(
-                    config,
-                    current_privacy,
-                    audio,
-                    entry.output_status.as_deref(),
-                ) else {
-                    return Ok(None);
-                };
-                history.add_with_audio_sync(entry, &policy, audio)
-            }) {
+        let ports = Arc::clone(&self.ports);
+        let config = config.clone();
+        let save_result = tokio::task::spawn_blocking(move || {
+            let Some(history) = ports.history_store() else {
+                return Ok(None);
+            };
+            ports
+                .config()
+                .with_current_history_privacy(|current_privacy| {
+                    let Some((policy, audio)) = prepare_history_retention(
+                        &config,
+                        current_privacy,
+                        audio,
+                        entry.output_status.as_deref(),
+                    ) else {
+                        return Ok(None);
+                    };
+                    history.add_with_audio_sync(entry, &policy, audio)
+                })
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("History save task failed: {error}"))
+        .and_then(|res| res);
+        match save_result {
             Ok(id) => {
                 if let Some(id) = id {
                     let sync_result = if let Some(app_handle) = self.ports.app_handle() {
