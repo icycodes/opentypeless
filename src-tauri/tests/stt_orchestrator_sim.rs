@@ -142,10 +142,15 @@ struct MockSttProvider {
     pending_events: VecDeque<TranscriptEvent>,
     recv_error_pending: Option<String>,
     retry_audio: Option<RetryAudio>,
+    sent_pcm_sink: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl MockSttProvider {
-    fn new(provider_name: String, behavior: ScriptedSttBehavior) -> Self {
+    fn new(
+        provider_name: String,
+        behavior: ScriptedSttBehavior,
+        sent_pcm_sink: Option<Arc<Mutex<Vec<u8>>>>,
+    ) -> Self {
         let pending_events = behavior.recv_events.iter().cloned().collect();
         let recv_error_pending = behavior.recv_error.clone();
         Self {
@@ -157,6 +162,7 @@ impl MockSttProvider {
             pending_events,
             recv_error_pending,
             retry_audio: None,
+            sent_pcm_sink,
         }
     }
 
@@ -194,6 +200,9 @@ impl SttProvider for MockSttProvider {
     async fn send_audio(&mut self, chunk: &[u8]) -> Result<(), AppError> {
         self.sent_chunks += 1;
         self.sent_pcm.extend_from_slice(chunk);
+        if let Some(sink) = &self.sent_pcm_sink {
+            sink.lock().unwrap().extend_from_slice(chunk);
+        }
         if self
             .behavior
             .send_error_after_chunks
@@ -241,7 +250,21 @@ impl SttProvider for MockSttProvider {
     }
 
     fn take_retry_audio(&mut self) -> Option<RetryAudio> {
-        self.retry_audio.take()
+        if let Some(audio) = self.retry_audio.take() {
+            return Some(audio);
+        }
+        if !self.behavior.retain_retry_audio_on_failure || self.sent_pcm.is_empty() {
+            return None;
+        }
+        let cfg = self.last_config.clone().unwrap_or_default();
+        let whisper_cfg = WhisperCompatConfig {
+            provider_name: self.provider_name.clone(),
+            endpoint: "http://127.0.0.1:0/sim".to_string(),
+            model: "sim-whisper".to_string(),
+            extra_fields: Vec::new(),
+            api_key_required: false,
+        };
+        RetryAudio::new(whisper_cfg, cfg, std::mem::take(&mut self.sent_pcm))
     }
 }
 
@@ -363,6 +386,7 @@ impl AudioCapturePort for SimAudioCapturePort {
 struct SimSttFactory {
     scripts: Mutex<VecDeque<ScriptedSttBehavior>>,
     calls: AtomicUsize,
+    last_retry_pcm: Arc<Mutex<Vec<u8>>>,
 }
 
 impl SimSttFactory {
@@ -370,6 +394,7 @@ impl SimSttFactory {
         Self {
             scripts: Mutex::new(VecDeque::new()),
             calls: AtomicUsize::new(0),
+            last_retry_pcm: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -379,6 +404,10 @@ impl SimSttFactory {
 
     fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn last_retry_pcm(&self) -> Vec<u8> {
+        self.last_retry_pcm.lock().unwrap().clone()
     }
 }
 
@@ -394,6 +423,7 @@ impl SttProviderFactory for SimSttFactory {
         Ok(Box::new(MockSttProvider::new(
             provider.to_string(),
             behavior,
+            None,
         )))
     }
 
@@ -408,7 +438,12 @@ impl SttProviderFactory for SimSttFactory {
             RetryProviderKind::Cloud { .. } => "cloud".to_string(),
         };
         let behavior = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
-        Box::new(MockSttProvider::new(name, behavior))
+        self.last_retry_pcm.lock().unwrap().clear();
+        Box::new(MockSttProvider::new(
+            name,
+            behavior,
+            Some(self.last_retry_pcm.clone()),
+        ))
     }
 }
 
@@ -1454,5 +1489,269 @@ async fn abort_and_dismiss_during_stt_errors_never_leak_retry_audio_or_stale_eve
 
     let rows = sim.ports.history.list(20, 0).await.expect("list history");
     assert_eq!(rows[0].raw_text, "clean session after aborts");
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dismiss_at_recording_boundary_never_misses_archive_and_abort_never_orphans_state() {
+    let mut sim = SimHarness::new(1601);
+
+    // Part 1: Abort during Preparing (while STT connect is still pending) must not leave
+    // orphaned recording_archive or stt_session behind.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        connect_delay_ms: 50,
+        ..ScriptedSttBehavior::default()
+    });
+    let start_pipeline = sim.pipeline.clone();
+    let start_task = tokio::spawn(async move { start_pipeline.start().await });
+    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Preparing);
+    sim.pipeline.abort();
+    tokio::time::advance(Duration::from_millis(60)).await;
+    start_task.await.expect("start join").expect("start ok");
+    sim.settle(20).await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+    assert!(
+        sim.ports
+            .history
+            .list(20, 0)
+            .await
+            .expect("list history")
+            .is_empty(),
+        "aborted Preparing session must not save any history row"
+    );
+
+    // Part 2: Dismiss immediately as soon as Recording becomes visible; archive and stt_session
+    // must already be installed atomically so the dismissed take is never lost.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        connect_delay_ms: 20,
+        ..ScriptedSttBehavior::default()
+    });
+    let start_pipeline = sim.pipeline.clone();
+    let start_task = tokio::spawn(async move { start_pipeline.start().await });
+    let expected_chunk = SimHarness::synthetic_pcm_chunk(16);
+    loop {
+        if sim.pipeline.current_state() == PipelineState::Recording {
+            if let Some(ctrl) = sim.ports.audio.active_control() {
+                ctrl.try_send_chunk(expected_chunk.clone())
+                    .expect("queue chunk at Recording boundary");
+            }
+            sim.pipeline.dismiss();
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+    }
+    start_task.await.expect("start join").expect("start ok");
+    sim.settle(50).await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(
+        rows.len(),
+        1,
+        "dismiss at Recording boundary must preserve the dismissed take"
+    );
+    assert_eq!(
+        rows[0].output_status.as_deref(),
+        Some(storage::HISTORY_STATUS_DISMISSED)
+    );
+    let wav = sim
+        .ports
+        .history
+        .read_audio(rows[0].id)
+        .await
+        .expect("read dismissed wav")
+        .expect("dismissed wav bytes");
+    assert_eq!(
+        decode_archive_wav(&wav).expect("decode wav"),
+        expected_chunk
+    );
+    sim.record_step("dismiss_at_recording_boundary", PipelineState::Recording)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dismiss_drains_queued_and_post_stop_flushed_chunks_into_history_wav() {
+    let mut sim = SimHarness::new(1602);
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior::default());
+
+    sim.pipeline.start().await.expect("start recording");
+    let ctrl = sim
+        .ports
+        .audio
+        .active_control()
+        .expect("active capture control");
+    ctrl.set_auto_close_on_stop(false);
+
+    let chunk1 = SimHarness::synthetic_pcm_chunk(1);
+    let chunk2 = SimHarness::synthetic_pcm_chunk(2);
+    let chunk3 = SimHarness::synthetic_pcm_chunk(3);
+
+    // Chunk 1 is consumed by the STT loop before dismiss.
+    assert!(ctrl.send_chunk(chunk1.clone()).await);
+    sim.settle(10).await;
+
+    // Chunk 2 is queued in audio_rx right before dismiss() without yielding.
+    ctrl.try_send_chunk(chunk2.clone())
+        .expect("queue chunk 2 before dismiss");
+
+    // Simulate capture flushing chunk 3 after handle.stop() and then closing the stream.
+    let flush_ctrl = ctrl.clone();
+    let flush_chunk3 = chunk3.clone();
+    let flush_task = tokio::spawn(async move {
+        while !flush_ctrl.is_stopped() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(flush_ctrl.send_chunk(flush_chunk3).await);
+        flush_ctrl.close_audio();
+    });
+
+    sim.pipeline.dismiss();
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+    flush_task.await.expect("flush task join");
+    sim.settle(50).await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].output_status.as_deref(),
+        Some(storage::HISTORY_STATUS_DISMISSED)
+    );
+    let wav = sim
+        .ports
+        .history
+        .read_audio(rows[0].id)
+        .await
+        .expect("read wav")
+        .expect("wav bytes");
+    let decoded = decode_archive_wav(&wav).expect("decode wav");
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&chunk1);
+    expected.extend_from_slice(&chunk2);
+    expected.extend_from_slice(&chunk3);
+    assert_eq!(
+        decoded, expected,
+        "dismissed WAV must include pre-dismiss, queued, and post-stop flushed chunks"
+    );
+    sim.record_step("dismiss_drained_all_chunks", PipelineState::Recording)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_error_retains_final_chunk_and_interrupted_tail_in_retry_audio() {
+    let mut sim = SimHarness::new(1603);
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        retain_retry_audio_on_failure: true,
+        ..ScriptedSttBehavior::default()
+    });
+
+    sim.pipeline.start().await.expect("start recording");
+    let ctrl = sim
+        .ports
+        .audio
+        .active_control()
+        .expect("active capture control");
+    ctrl.set_auto_close_on_stop(false);
+
+    let chunk1 = SimHarness::synthetic_pcm_chunk(10);
+    let chunk2 = SimHarness::synthetic_pcm_chunk(20);
+    let chunk3 = SimHarness::synthetic_pcm_chunk(30);
+
+    // Chunk 1 arrives normally before capture error.
+    assert!(ctrl.send_chunk(chunk1.clone()).await);
+    sim.settle(10).await;
+
+    // Capture fails and delivers chunk 2 (observed with capture_status.error())
+    // plus chunk 3 shortly after (drained by interrupted_tail::drain).
+    ctrl.inject_capture_error("simulated USB mic unplug");
+    ctrl.try_send_chunk(chunk2.clone())
+        .expect("queue final chunk with capture error");
+    let tail_ctrl = ctrl.clone();
+    let tail_chunk3 = chunk3.clone();
+    let tail_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(tail_ctrl.send_chunk(tail_chunk3).await);
+        tail_ctrl.close_audio();
+    });
+
+    tail_task.await.expect("tail task join");
+    sim.settle(50).await;
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&chunk1);
+    expected.extend_from_slice(&chunk2);
+    expected.extend_from_slice(&chunk3);
+
+    assert!(
+        sim.pipeline.has_retry_audio(),
+        "capture error must retain RetryAudio"
+    );
+
+    // Retry transcription must forward the complete PCM including chunk 2 and interrupted tail chunk 3.
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("retried full tail".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline
+        .retry_transcription()
+        .await
+        .expect("retry_transcription ok");
+    sim.settle(30).await;
+
+    assert_eq!(
+        sim.ports.stt.last_retry_pcm(),
+        expected,
+        "RetryAudio must retain pre-error chunk, final capture-error chunk, and interrupted tail"
+    );
+    sim.record_step("capture_error_retry_tail", PipelineState::Idle)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn save_recording_only_history_skips_history_changed_when_no_row_persisted() {
+    let mut sim = SimHarness::new(1604);
+    // Disable history retention so save_history returns None.
+    *sim.ports.privacy.lock().unwrap() = Some((
+        HistoryRetentionPolicy {
+            enabled: false,
+            ..HistoryRetentionPolicy::default()
+        },
+        false,
+    ));
+
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior::default());
+    sim.pipeline.start().await.expect("start recording");
+    sim.push_chunks_and_settle(2, 40).await;
+    let _ = sim.ports.events.drain_events();
+
+    sim.pipeline.dismiss();
+    sim.settle(50).await;
+
+    let events = sim.ports.events.drain_events();
+    assert!(
+        !events.iter().any(|(name, _)| name == "history:changed"),
+        "history:changed must NOT be emitted when save_history returned None; events={events:?}"
+    );
+    assert!(
+        sim.ports
+            .history
+            .list(20, 0)
+            .await
+            .expect("list history")
+            .is_empty(),
+        "no history row should be persisted when retention is disabled"
+    );
+    sim.record_step("privacy_disabled_dismiss", PipelineState::Recording)
+        .await;
     sim.assert_final_invariants().await;
 }

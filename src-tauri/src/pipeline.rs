@@ -239,11 +239,15 @@ impl PipelineState {
     }
 }
 
+const DISMISS_ARCHIVE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Clone)]
 struct SttTaskControl {
     id: u64,
     done: Arc<Notify>,
     abort: Arc<Notify>,
+    preserve_archive_on_abort: Arc<AtomicBool>,
+    archive_drained: tokio::sync::watch::Receiver<bool>,
 }
 
 fn should_finalize_stt_task(
@@ -1179,6 +1183,7 @@ type RecordingArchive = Arc<Mutex<crate::audio::archive::ArchiveBuffer>>;
 struct DismissedTake {
     session_id: Option<u64>,
     archive: RecordingArchive,
+    archive_drained: Option<tokio::sync::watch::Receiver<bool>>,
     config: storage::AppConfig,
     app_ctx: RecordingContext,
     voice_mode: crate::voice_intent::VoiceMode,
@@ -2169,6 +2174,13 @@ impl PipelineHandle {
         if let Some(take) = take {
             let pipeline = self.clone();
             self.ports.spawn_background(Box::pin(async move {
+                if let Some(mut drained) = take.archive_drained {
+                    let _ = tokio::time::timeout(
+                        DISMISS_ARCHIVE_DRAIN_TIMEOUT,
+                        drained.wait_for(|done| *done),
+                    )
+                    .await;
+                }
                 pipeline
                     .save_dismissed_take(
                         &take.app_ctx,
@@ -2200,9 +2212,21 @@ impl PipelineHandle {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()?;
+        let archive_drained = self
+            .stt_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|control| {
+                control
+                    .preserve_archive_on_abort
+                    .store(true, Ordering::SeqCst);
+                control.archive_drained.clone()
+            });
         Some(DismissedTake {
             session_id: Some(self.active_stt_session_id.load(Ordering::SeqCst)),
             archive,
+            archive_drained,
             config,
             app_ctx,
             voice_mode: self
@@ -2244,7 +2268,7 @@ impl PipelineHandle {
             .stt_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .take()
         {
             control.abort.notify_one();
             control.done.notify_one();
@@ -2702,16 +2726,90 @@ impl PipelineHandle {
         }
         let audio_vol = handle.get_volume();
         let capture_status = handle.status();
-        *self.audio_volume.lock().unwrap_or_else(|e| e.into_inner()) = audio_vol;
-        *self.audio_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        if operation.is_cancelled() {
-            tracing::info!("Pipeline aborted after storing audio capture, stopping capture");
-            {
-                let mut handle = self.audio_handle.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref mut h) = *handle {
-                    h.stop();
-                }
-                *handle = None;
+        let device_name = handle.device_name();
+        let capture_meter = device_name
+            .as_ref()
+            .map(|name| (name.clone(), handle.meter()));
+        let resolved_limit = stt::capabilities::resolve_recording_limit(
+            &config_data,
+            None,
+            chrono::Utc::now().timestamp(),
+        );
+        let effective_max_seconds = provider
+            .recording_limit_override_seconds()
+            .map_or(resolved_limit.effective_max_seconds, |override_seconds| {
+                resolved_limit.effective_max_seconds.min(override_seconds)
+            });
+        let deadline_explanation_key = provider
+            .recording_limit_override_explanation_key()
+            .unwrap_or(&resolved_limit.capability.explanation_key)
+            .to_string();
+        let (archive_drained_tx, archive_drained_rx) = tokio::sync::watch::channel(false);
+        let mut pending_handle = Some(handle);
+        let mut started_session: Option<(
+            u64,
+            crate::recording_deadline::RecordingDeadline,
+            SttTaskControl,
+            Option<RecordingArchive>,
+        )> = None;
+        let published = self.operations.update_if_active(&operation, || {
+            let session_id = self.active_stt_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let recording_deadline = crate::recording_deadline::RecordingDeadline::new(
+                session_id,
+                crate::recording_deadline::RecordingKind::Dictation,
+                capture_ready_at,
+                effective_max_seconds,
+            );
+            let stt_control = SttTaskControl {
+                id: session_id,
+                done: Arc::new(Notify::new()),
+                abort: Arc::new(Notify::new()),
+                preserve_archive_on_abort: Arc::new(AtomicBool::new(false)),
+                archive_drained: archive_drained_rx.clone(),
+            };
+            let archive = (config_data.save_recording_audio && config_data.history_enabled)
+                .then(|| Arc::new(Mutex::new(crate::audio::archive::ArchiveBuffer::default())));
+            *self.audio_volume.lock().unwrap_or_else(|e| e.into_inner()) = audio_vol;
+            *self.audio_handle.lock().unwrap_or_else(|e| e.into_inner()) = pending_handle.take();
+            self.active_deadline_session_id
+                .store(session_id, Ordering::SeqCst);
+            *self
+                .recording_start
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(capture_ready_at.monotonic);
+            *self
+                .active_translation_operation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = options.force_translate.then(|| {
+                let mut translation =
+                    TranslationOperationState::new(config_data.translation.active_target.clone());
+                translation.recording_session_id = Some(session_id);
+                translation
+            });
+            // Selected text will be captured in stop() after hotkey is released,
+            // so Ctrl+C simulation won't conflict with held keys.
+            *self
+                .preloaded_selected_text
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .preloaded_selection_error
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
+            *self.stt_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(stt_control.clone());
+            *self
+                .recording_archive
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = archive.clone();
+            self.publish_state(PipelineState::Recording);
+            started_session = Some((session_id, recording_deadline, stt_control, archive));
+        });
+        let Some((session_id, recording_deadline, stt_control, archive)) =
+            started_session.filter(|_| published)
+        else {
+            tracing::info!("Pipeline aborted before recording started");
+            if let Some(mut handle) = pending_handle {
+                handle.stop();
             }
             *self
                 .preloaded_config
@@ -2729,33 +2827,9 @@ impl PipelineHandle {
                 .preloaded_correction_rules
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
-            self.finish_operation(&operation);
             return Ok(());
-        }
-
-        let session_id = self.active_stt_session_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let resolved_limit = stt::capabilities::resolve_recording_limit(
-            &config_data,
-            None,
-            chrono::Utc::now().timestamp(),
-        );
-        let effective_max_seconds = provider
-            .recording_limit_override_seconds()
-            .map_or(resolved_limit.effective_max_seconds, |override_seconds| {
-                resolved_limit.effective_max_seconds.min(override_seconds)
-            });
-        let deadline_explanation_key = provider
-            .recording_limit_override_explanation_key()
-            .unwrap_or(&resolved_limit.capability.explanation_key)
-            .to_string();
-        let recording_deadline = crate::recording_deadline::RecordingDeadline::new(
-            session_id,
-            crate::recording_deadline::RecordingKind::Dictation,
-            capture_ready_at,
-            effective_max_seconds,
-        );
-        self.active_deadline_session_id
-            .store(session_id, Ordering::SeqCst);
+        };
+        self.refresh_tray_state();
         if let Some(session_token) = managed_cloud_session_token {
             if self.ports.app_handle().is_some() {
                 let warmup_client = self.shared_client.clone();
@@ -2781,43 +2855,9 @@ impl PipelineHandle {
                 });
             }
         }
-        *self
-            .recording_start
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(capture_ready_at.monotonic);
-        *self
-            .active_translation_operation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = options.force_translate.then(|| {
-            let mut translation =
-                TranslationOperationState::new(config_data.translation.active_target.clone());
-            translation.recording_session_id = Some(session_id);
-            translation
-        });
-        if !self.set_operation_state(&operation, PipelineState::Recording) {
-            tracing::info!("Pipeline aborted before recording started");
-            self.active_deadline_session_id.store(0, Ordering::SeqCst);
-            *self
-                .active_translation_operation
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = None;
-            return Ok(());
-        }
         self.ports.emit("pipeline:voice_mode", voice_mode);
-        let device_name = self
-            .audio_handle
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .and_then(AudioCaptureHandle::device_name);
         self.ports.events().emit_device_notice_changed(device_name);
         if let Some(app_handle) = self.ports.app_handle() {
-            let capture_meter = self
-                .audio_handle
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .as_ref()
-                .and_then(|capture| capture.device_name().map(|name| (name, capture.meter())));
             if let Some((name, meter)) = capture_meter {
                 crate::audio::better_microphone::schedule(app_handle.clone(), name, meter);
             }
@@ -2891,36 +2931,13 @@ impl PipelineHandle {
             }
         });
 
-        // Selected text will be captured in stop() after hotkey is released,
-        // so Ctrl+C simulation won't conflict with held keys.
-        *self
-            .preloaded_selected_text
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        *self
-            .preloaded_selection_error
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-
         // STT streaming task — provider is already connected
         let stt_events = self.ports.events();
         let accumulated = self.accumulated_text.clone();
-        let stt_control = SttTaskControl {
-            id: session_id,
-            done: Arc::new(Notify::new()),
-            abort: Arc::new(Notify::new()),
-        };
-        *self.stt_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(stt_control.clone());
         let abort_flag_ref = operation.abort_flag();
         let active_session_id_ref = self.active_stt_session_id.clone();
         let stt_error_ref = self.stt_error.clone();
         let retry_audio_ref = self.retry_audio.clone();
-        let archive = (config_data.save_recording_audio && config_data.history_enabled)
-            .then(|| Arc::new(Mutex::new(crate::audio::archive::ArchiveBuffer::default())));
-        *self
-            .recording_archive
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = archive.clone();
         let capture_failure_pipeline = self.clone();
         let operations_for_retry = self.operations.clone();
         let operation_for_retry = operation.clone();
@@ -2952,6 +2969,15 @@ impl PipelineHandle {
                                 .append(data);
                         }
                         if let Some(error) = capture_status.error() {
+                            if let Some(data) = chunk {
+                                if let Err(send_err) = provider.send_audio(&data).await {
+                                    tracing::debug!(
+                                        provider = %provider.name(),
+                                        error_kind = stt_error_kind(&send_err),
+                                        "Failed forwarding final chunk on capture error"
+                                    );
+                                }
+                            }
                             operations_for_retry.update_if_active(&operation_for_retry, || {
                                 if let Some(user_error) = latch_stt_task_error_if_active(
                                     abort_flag_ref.as_ref(),
@@ -3254,6 +3280,7 @@ impl PipelineHandle {
             }
 
             if let Some(error) = capture_status.error() {
+                let mut interrupted_tail_chunks: Vec<Vec<u8>> = Vec::new();
                 crate::audio::interrupted_tail::drain(
                     &mut audio_rx,
                     operation_for_retry.cancel_receiver(),
@@ -3264,9 +3291,20 @@ impl PipelineHandle {
                                 .unwrap_or_else(|error| error.into_inner())
                                 .append(&data);
                         }
+                        interrupted_tail_chunks.push(data);
                     },
                 )
                 .await;
+                for data in &interrupted_tail_chunks {
+                    if let Err(send_err) = provider.send_audio(data).await {
+                        tracing::debug!(
+                            provider = %provider.name(),
+                            error_kind = stt_error_kind(&send_err),
+                            "Stopped forwarding interrupted tail to STT provider"
+                        );
+                        break;
+                    }
+                }
                 if let Some(audio) = provider.take_retry_audio() {
                     let mut stored = false;
                     operations_for_retry.update_if_active(&operation_for_retry, || {
@@ -3313,6 +3351,29 @@ impl PipelineHandle {
                     }
                 });
             }
+            if stt_control.preserve_archive_on_abort.load(Ordering::SeqCst) {
+                if let Some(archive) = &archive {
+                    let deadline = tokio::time::Instant::now() + DISMISS_ARCHIVE_DRAIN_TIMEOUT;
+                    loop {
+                        while let Ok(data) = audio_rx.try_recv() {
+                            archive
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .append(&data);
+                        }
+                        match tokio::time::timeout_at(deadline, audio_rx.recv()).await {
+                            Ok(Some(data)) => {
+                                archive
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .append(&data);
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
+            }
+            let _ = archive_drained_tx.send(true);
             if !disconnected {
                 cleanup_stt_provider_best_effort(provider.as_mut(), STT_CLEANUP_DISCONNECT_TIMEOUT)
                     .await;
@@ -4747,7 +4808,9 @@ impl PipelineHandle {
                 },
             )
             .await;
-        self.ports.emit("history:changed", ());
+        if id.is_some() {
+            self.ports.emit("history:changed", ());
+        }
         id
     }
 
