@@ -1106,8 +1106,10 @@ enum SttWaitOutcome {
     Text(String),
     NoSpeech,
     RecognitionEmpty,
-    /// Aborted, superseded, timed out or failed before a transcript completed.
+    /// Aborted, superseded, or failed before a transcript completed.
     Interrupted,
+    /// Finalization timed out while this operation still owned the session.
+    TimedOut,
 }
 
 fn empty_recognition_outcome(heard_audio: bool) -> SttWaitOutcome {
@@ -1166,7 +1168,9 @@ fn unfinished_take_status(
             status: Some(storage::HISTORY_STATUS_RECOGNITION_FAILED.to_string()),
             error: Some("stt_empty_result".into()),
         }),
-        SttWaitOutcome::Interrupted => Some(HistoryOutputMetadata::recognition_failed()),
+        SttWaitOutcome::Interrupted | SttWaitOutcome::TimedOut => {
+            Some(HistoryOutputMetadata::recognition_failed())
+        }
     }
 }
 
@@ -3281,10 +3285,14 @@ impl PipelineHandle {
         let deadline_events = self.ports.events();
         let active_deadline_session_id = self.active_deadline_session_id.clone();
         let deadline_provider_id = resolved_limit.capability.provider_id;
+        let deadline_operation = operation.clone();
         tokio::spawn(async move {
             let reached = crate::recording_deadline::drive_recording_deadline(
                 recording_deadline,
-                || active_deadline_session_id.load(Ordering::SeqCst) == session_id,
+                || {
+                    !deadline_operation.is_cancelled()
+                        && active_deadline_session_id.load(Ordering::SeqCst) == session_id
+                },
                 |signal| match signal {
                     crate::recording_deadline::RecordingDeadlineSignal::Warning {
                         seconds_remaining,
@@ -3319,7 +3327,10 @@ impl PipelineHandle {
             )
             .await;
             if reached {
-                if let Err(error) = deadline_pipeline.stop().await {
+                if let Err(error) = deadline_pipeline
+                    .stop_recording_operation(Some(session_id), deadline_operation)
+                    .await
+                {
                     tracing::error!("Failed to stop recording at the provider deadline: {error}");
                 }
             }
@@ -3624,11 +3635,17 @@ impl PipelineHandle {
             SttWaitOutcome::Text(text) => text,
             SttWaitOutcome::NoSpeech
             | SttWaitOutcome::RecognitionEmpty
-            | SttWaitOutcome::Interrupted => {
+            | SttWaitOutcome::Interrupted
+            | SttWaitOutcome::TimedOut => {
                 let keeps_failed_take = stt_control.as_ref().is_some_and(|control| {
+                    let expected_session_id = if matches!(outcome, SttWaitOutcome::TimedOut) {
+                        control.id.saturating_add(1)
+                    } else {
+                        control.id
+                    };
                     crate::audio::archive::should_save_failed_recording(
                         operation.is_aborted(),
-                        control.id,
+                        expected_session_id,
                         self.active_stt_session_id.load(Ordering::SeqCst),
                     )
                 });
@@ -3857,14 +3874,21 @@ impl PipelineHandle {
             if let Err(error) =
                 crate::stt_finalize::wait_for_completion(&control.done, timeout).await
             {
+                let next_session_id = control.id.saturating_add(1);
                 if self
                     .active_stt_session_id
-                    .compare_exchange(control.id, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .compare_exchange(
+                        control.id,
+                        next_session_id,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
                     .is_ok()
                 {
                     control.abort.notify_one();
                     self.ports.emit("pipeline:error", error.to_user_error());
                     self.finish_operation(operation);
+                    return Ok(SttWaitOutcome::TimedOut);
                 }
                 return Ok(SttWaitOutcome::Interrupted);
             }

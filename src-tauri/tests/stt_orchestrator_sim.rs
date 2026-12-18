@@ -1102,3 +1102,121 @@ async fn seeded_single_replay_from_env() {
     let mut sim = SimHarness::new(seed);
     sim.run_faulted_schedule(10).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn stale_deadline_after_rapid_abort_and_restart_never_stops_next_session() {
+    let mut sim = SimHarness::new(1401);
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("session 1 should be aborted".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+
+    // Start session 1 and advance right up to the 600s provider deadline.
+    sim.pipeline.start().await.expect("start session 1");
+    let session_1_id = sim.pipeline.active_stt_session_id();
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Recording);
+    sim.push_chunks_and_settle(2, 1).await;
+
+    tokio::time::advance(Duration::from_secs(599)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Recording);
+
+    // Abort session 1 and immediately start session 2 right before session 1's deadline fires.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("session 2 survived stale deadline".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.abort();
+    sim.pipeline.start().await.expect("start session 2");
+    let session_2_id = sim.pipeline.active_stt_session_id();
+    assert!(
+        session_2_id > session_1_id,
+        "expected session 2 id ({session_2_id}) > session 1 id ({session_1_id})"
+    );
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Recording);
+
+    // Advance well past session 1's original 600s deadline; session 2 must stay Recording.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    sim.settle(50).await;
+    assert_eq!(
+        sim.pipeline.current_state(),
+        PipelineState::Recording,
+        "stale deadline from session 1 must not stop session 2"
+    );
+
+    // Session 2 completes normally with its own transcript.
+    sim.push_chunks_and_settle(2, 2).await;
+    sim.pipeline.stop().await.expect("stop session 2");
+    sim.settle(50).await;
+    sim.record_step("session_2_finished", PipelineState::Recording)
+        .await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].raw_text, "session 2 survived stale deadline");
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_stt_session_id_is_strictly_monotonic_nonzero_across_wait_for_stt_timeouts() {
+    let mut sim = SimHarness::new(1402);
+
+    // Session 1: disconnect hangs longer than the provider STT finalize timeout.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_delay_ms: 600_000,
+        disconnect_mode: SttDisconnectMode::Text("late transcript after timeout".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start session 1");
+    let session_1_id = sim.pipeline.active_stt_session_id();
+    assert!(session_1_id > 0, "first session id must be non-zero");
+    sim.push_chunks_and_settle(3, 1).await;
+
+    // Trigger stop(); under paused time, wait_for_stt will advance past the 120s timeout.
+    sim.pipeline.stop().await.expect("stop session 1 (timeout)");
+    sim.settle(50).await;
+    sim.record_step("session_1_timed_out", PipelineState::Recording)
+        .await;
+
+    let after_timeout_id = sim.pipeline.active_stt_session_id();
+    assert!(
+        after_timeout_id > session_1_id,
+        "active_stt_session_id must stay strictly monotonic non-zero after timeout \
+         (got {after_timeout_id}, session_1_id={session_1_id})"
+    );
+
+    // Timed-out recording must still be preserved as recognition_failed with audio.
+    let rows_after_timeout = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows_after_timeout.len(), 1);
+    assert_eq!(
+        rows_after_timeout[0].output_status.as_deref(),
+        Some(storage::HISTORY_STATUS_RECOGNITION_FAILED)
+    );
+    assert!(rows_after_timeout[0].has_audio);
+
+    // Session 2 must receive a strictly larger session id and never reuse session 1's id.
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("session 2 after timeout".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start session 2");
+    let session_2_id = sim.pipeline.active_stt_session_id();
+    assert!(
+        session_2_id > after_timeout_id && session_2_id > session_1_id,
+        "session 2 id ({session_2_id}) must exceed after_timeout_id ({after_timeout_id}) and session 1 id ({session_1_id})"
+    );
+    sim.push_chunks_and_settle(2, 2).await;
+    sim.pipeline.stop().await.expect("stop session 2");
+    sim.settle(50).await;
+    sim.record_step("session_2_finished", PipelineState::Recording)
+        .await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].raw_text, "session 2 after timeout");
+    sim.assert_final_invariants().await;
+}
