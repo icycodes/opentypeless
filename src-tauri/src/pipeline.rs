@@ -3524,6 +3524,11 @@ impl PipelineHandle {
         self.stop_recording(None).await
     }
 
+    /// Public entry point for integration tests and simulations to exercise `stop_from_capsule`.
+    pub async fn finish_from_capsule(&self, expected_session_id: Option<u64>) -> Result<()> {
+        self.stop_from_capsule(expected_session_id).await
+    }
+
     pub(crate) async fn stop_from_capsule(&self, expected_session_id: Option<u64>) -> Result<()> {
         let Some(session_id) = expected_session_id else {
             return Ok(());

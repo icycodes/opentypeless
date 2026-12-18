@@ -111,11 +111,14 @@ struct ScriptedSttBehavior {
     connect_delay_ms: u64,
     connect_error: Option<String>,
     send_error_after_chunks: Option<usize>,
+    recv_after_chunks: usize,
     recv_events: Vec<TranscriptEvent>,
+    empty_recv_count: usize,
     recv_error: Option<String>,
     disconnect_delay_ms: u64,
     disconnect_mode: SttDisconnectMode,
     retain_retry_audio_on_failure: bool,
+    use_cloud_retry_audio: bool,
 }
 
 impl Default for ScriptedSttBehavior {
@@ -124,11 +127,14 @@ impl Default for ScriptedSttBehavior {
             connect_delay_ms: 0,
             connect_error: None,
             send_error_after_chunks: None,
+            recv_after_chunks: 0,
             recv_events: Vec::new(),
+            empty_recv_count: 0,
             recv_error: None,
             disconnect_delay_ms: 0,
             disconnect_mode: SttDisconnectMode::Text("simulated transcript".to_string()),
             retain_retry_audio_on_failure: true,
+            use_cloud_retry_audio: false,
         }
     }
 }
@@ -140,6 +146,7 @@ struct MockSttProvider {
     sent_pcm: Vec<u8>,
     last_config: Option<SttConfig>,
     pending_events: VecDeque<TranscriptEvent>,
+    remaining_empty_recvs: usize,
     recv_error_pending: Option<String>,
     retry_audio: Option<RetryAudio>,
     sent_pcm_sink: Option<Arc<Mutex<Vec<u8>>>>,
@@ -152,6 +159,7 @@ impl MockSttProvider {
         sent_pcm_sink: Option<Arc<Mutex<Vec<u8>>>>,
     ) -> Self {
         let pending_events = behavior.recv_events.iter().cloned().collect();
+        let remaining_empty_recvs = behavior.empty_recv_count;
         let recv_error_pending = behavior.recv_error.clone();
         Self {
             provider_name,
@@ -160,17 +168,18 @@ impl MockSttProvider {
             sent_pcm: Vec::new(),
             last_config: None,
             pending_events,
+            remaining_empty_recvs,
             recv_error_pending,
             retry_audio: None,
             sent_pcm_sink,
         }
     }
 
-    fn latch_retry_audio(&mut self) {
-        if !self.behavior.retain_retry_audio_on_failure || self.sent_pcm.is_empty() {
-            return;
-        }
+    fn build_retry_audio(&self, pcm: Vec<u8>) -> Option<RetryAudio> {
         let cfg = self.last_config.clone().unwrap_or_default();
+        if self.behavior.use_cloud_retry_audio || self.provider_name == "cloud" {
+            return RetryAudio::for_cloud("https://cloud.sim.local".to_string(), cfg, pcm);
+        }
         let whisper_cfg = WhisperCompatConfig {
             provider_name: self.provider_name.clone(),
             endpoint: "http://127.0.0.1:0/sim".to_string(),
@@ -178,7 +187,14 @@ impl MockSttProvider {
             extra_fields: Vec::new(),
             api_key_required: false,
         };
-        if let Some(retained) = RetryAudio::new(whisper_cfg, cfg, self.sent_pcm.clone()) {
+        RetryAudio::new(whisper_cfg, cfg, pcm)
+    }
+
+    fn latch_retry_audio(&mut self) {
+        if !self.behavior.retain_retry_audio_on_failure || self.sent_pcm.is_empty() {
+            return;
+        }
+        if let Some(retained) = self.build_retry_audio(self.sent_pcm.clone()) {
             self.retry_audio = Some(retained);
         }
     }
@@ -217,11 +233,18 @@ impl SttProvider for MockSttProvider {
     }
 
     async fn recv_transcript(&mut self) -> Result<Option<TranscriptEvent>, AppError> {
+        if self.sent_chunks < self.behavior.recv_after_chunks {
+            std::future::pending::<()>().await;
+        }
         if let Some(ev) = self.pending_events.pop_front() {
             if matches!(ev, TranscriptEvent::Error { .. }) {
                 self.latch_retry_audio();
             }
             return Ok(Some(ev));
+        }
+        if self.remaining_empty_recvs > 0 {
+            self.remaining_empty_recvs -= 1;
+            return Ok(None);
         }
         if let Some(err) = self.recv_error_pending.take() {
             self.latch_retry_audio();
@@ -256,15 +279,8 @@ impl SttProvider for MockSttProvider {
         if !self.behavior.retain_retry_audio_on_failure || self.sent_pcm.is_empty() {
             return None;
         }
-        let cfg = self.last_config.clone().unwrap_or_default();
-        let whisper_cfg = WhisperCompatConfig {
-            provider_name: self.provider_name.clone(),
-            endpoint: "http://127.0.0.1:0/sim".to_string(),
-            model: "sim-whisper".to_string(),
-            extra_fields: Vec::new(),
-            api_key_required: false,
-        };
-        RetryAudio::new(whisper_cfg, cfg, std::mem::take(&mut self.sent_pcm))
+        let pcm = std::mem::take(&mut self.sent_pcm);
+        self.build_retry_audio(pcm)
     }
 }
 
@@ -275,11 +291,24 @@ impl SttProvider for MockSttProvider {
 #[derive(Default)]
 struct SimEventSink {
     events: Mutex<Vec<(String, serde_json::Value)>>,
+    all_events: Mutex<Vec<(String, serde_json::Value)>>,
 }
 
 impl SimEventSink {
+    fn record(&self, event: String, payload: serde_json::Value) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((event.clone(), payload.clone()));
+        self.all_events.lock().unwrap().push((event, payload));
+    }
+
     fn drain_events(&self) -> Vec<(String, serde_json::Value)> {
         self.events.lock().unwrap().drain(..).collect()
+    }
+
+    fn snapshot_all_events(&self) -> Vec<(String, serde_json::Value)> {
+        self.all_events.lock().unwrap().clone()
     }
 
     fn drain_names(&self) -> Vec<String> {
@@ -292,24 +321,21 @@ impl SimEventSink {
 
 impl EventSink for SimEventSink {
     fn emit_json(&self, event: &str, payload: serde_json::Value) {
-        self.events
-            .lock()
-            .unwrap()
-            .push((event.to_string(), payload));
+        self.record(event.to_string(), payload);
     }
 
     fn emit_owned_cloud_session_invalid(&self, _error: &AppError, expected_session_epoch: &str) {
-        self.events.lock().unwrap().push((
+        self.record(
             "cloud:session_invalid".to_string(),
             serde_json::json!({ "sessionEpoch": expected_session_epoch }),
-        ));
+        );
     }
 
     fn emit_device_notice_changed(&self, device_name: Option<String>) {
-        self.events.lock().unwrap().push((
+        self.record(
             "audio:device_notice".to_string(),
             serde_json::json!({ "deviceName": device_name }),
-        ));
+        );
     }
 }
 
@@ -638,6 +664,7 @@ struct SimHarness {
     pipeline: PipelineHandle,
     trace: Vec<SimTraceEntry>,
     step: usize,
+    max_session_pcm_bytes: AtomicUsize,
 }
 
 impl SimHarness {
@@ -651,7 +678,13 @@ impl SimHarness {
             pipeline,
             trace: Vec::new(),
             step: 0,
+            max_session_pcm_bytes: AtomicUsize::new(0),
         }
+    }
+
+    fn note_session_pcm_bytes(&self, bytes: usize) {
+        self.max_session_pcm_bytes
+            .fetch_max(bytes, Ordering::SeqCst);
     }
 
     async fn settle(&self, ms: u64) {
@@ -758,7 +791,37 @@ impl SimHarness {
             self.dump_trace_and_panic("RetryAudio retained non-empty api_key at end of schedule");
         }
 
-        // 3. SQLite + WAV integrity
+        // 3. Session-ID monotonicity across recorded trace steps
+        let mut prev_session_id = 0u64;
+        for entry in &self.trace {
+            if entry.session_id < prev_session_id {
+                self.dump_trace_and_panic(&format!(
+                    "Session-ID monotonicity violation at step {}: {} < {}",
+                    entry.step, entry.session_id, prev_session_id
+                ));
+            }
+            prev_session_id = entry.session_id;
+        }
+
+        // 4. pipeline:state transition ordering: Idle must never fire before pipeline:failed_take
+        let all_events = self.ports.events.snapshot_all_events();
+        let mut saw_idle_since_transcribing = false;
+        for (idx, (name, payload)) in all_events.iter().enumerate() {
+            if name == "pipeline:state" {
+                if payload == "transcribing" || payload == "recording" || payload == "preparing" {
+                    saw_idle_since_transcribing = false;
+                } else if payload == "idle" {
+                    saw_idle_since_transcribing = true;
+                }
+            } else if name == "pipeline:failed_take" && saw_idle_since_transcribing {
+                self.dump_trace_and_panic(&format!(
+                    "State ordering violation at event #{idx}: pipeline:failed_take emitted after pipeline:state=idle"
+                ));
+            }
+        }
+
+        // 5. SQLite + WAV integrity & PCM-in vs WAV-out conservation bounds
+        let max_sent_pcm = self.max_session_pcm_bytes.load(Ordering::SeqCst);
         let rows = self
             .ports
             .history
@@ -785,8 +848,20 @@ impl SimHarness {
                         row.id
                     ))
                 });
-                if pcm.is_empty() {
-                    self.dump_trace_and_panic(&format!("Row {} decoded to empty PCM", row.id));
+                if pcm.is_empty() || !pcm.len().is_multiple_of(2) {
+                    self.dump_trace_and_panic(&format!(
+                        "Row {} decoded to invalid PCM length {}",
+                        row.id,
+                        pcm.len()
+                    ));
+                }
+                if max_sent_pcm > 0 && pcm.len() > max_sent_pcm {
+                    self.dump_trace_and_panic(&format!(
+                        "Row {} WAV PCM length {} exceeded max session PCM input {}",
+                        row.id,
+                        pcm.len(),
+                        max_sent_pcm
+                    ));
                 }
             }
             if matches!(
@@ -836,7 +911,7 @@ impl SimHarness {
     /// (which will be turned into failing regression schedules in their respective PRs).
     async fn run_faulted_schedule(&mut self, num_rounds: usize) {
         for round in 0..num_rounds {
-            let scenario = self.rng.gen_range(9);
+            let scenario = self.rng.gen_range(14);
             let before = self.pipeline.current_state();
 
             match scenario {
@@ -1007,7 +1082,7 @@ impl SimHarness {
                 }
 
                 // 8: Empty recognition with heard_audio -> recognition_failed -> optional retry_history_transcription
-                _ => {
+                8 => {
                     self.ports.audio.push_script(CaptureScript::default());
                     self.ports.stt.push_script(ScriptedSttBehavior {
                         disconnect_mode: SttDisconnectMode::Empty,
@@ -1042,6 +1117,135 @@ impl SimHarness {
                         }
                     }
                 }
+
+                // 9: Concurrent tokio::join! stop() + abort() race
+                9 => {
+                    self.ports.audio.push_script(CaptureScript::default());
+                    self.ports.stt.push_script(ScriptedSttBehavior {
+                        disconnect_delay_ms: 20,
+                        disconnect_mode: SttDisconnectMode::Text(format!("race abort {round}")),
+                        ..ScriptedSttBehavior::default()
+                    });
+                    let _ = self.pipeline.start().await;
+                    self.record_step("start_join_stop_abort", before).await;
+                    self.push_chunks_and_settle(2, round as u8).await;
+                    let b2 = self.pipeline.current_state();
+                    let p_stop = self.pipeline.clone();
+                    let p_abort = self.pipeline.clone();
+                    let _ = tokio::join!(p_stop.stop(), async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        p_abort.abort();
+                    });
+                    self.settle(50).await;
+                    self.wait_for_idle().await;
+                    self.record_step("join_stop_abort", b2).await;
+                }
+
+                // 10: Concurrent tokio::join! stop() + dismiss() race
+                10 => {
+                    self.ports.audio.push_script(CaptureScript::default());
+                    self.ports.stt.push_script(ScriptedSttBehavior {
+                        disconnect_delay_ms: 20,
+                        disconnect_mode: SttDisconnectMode::Text(format!("race dismiss {round}")),
+                        ..ScriptedSttBehavior::default()
+                    });
+                    let _ = self.pipeline.start().await;
+                    self.record_step("start_join_stop_dismiss", before).await;
+                    self.push_chunks_and_settle(2, round as u8).await;
+                    let b2 = self.pipeline.current_state();
+                    let p_stop = self.pipeline.clone();
+                    let p_dismiss = self.pipeline.clone();
+                    let _ = tokio::join!(p_stop.stop(), async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        p_dismiss.dismiss();
+                    });
+                    self.settle(50).await;
+                    self.wait_for_idle().await;
+                    self.record_step("join_stop_dismiss", b2).await;
+                }
+
+                // 11: Streaming Partial/Final + Ok(None) empty-recv spin guard + stop_from_capsule
+                11 => {
+                    self.ports.audio.push_script(CaptureScript::default());
+                    self.ports.stt.push_script(ScriptedSttBehavior {
+                        recv_events: vec![
+                            TranscriptEvent::SpeechStarted,
+                            TranscriptEvent::Partial {
+                                text: "streaming".to_string(),
+                            },
+                            TranscriptEvent::Final {
+                                text: format!("streamed round {round}"),
+                                confidence: 0.95,
+                            },
+                            TranscriptEvent::SpeechEnded,
+                        ],
+                        empty_recv_count: 6,
+                        disconnect_mode: SttDisconnectMode::Empty,
+                        ..ScriptedSttBehavior::default()
+                    });
+                    let _ = self.pipeline.start().await;
+                    let sid = self.pipeline.active_stt_session_id();
+                    self.record_step("start_streaming_capsule_stop", before)
+                        .await;
+                    self.push_chunks_and_settle(2, round as u8).await;
+                    let b2 = self.pipeline.current_state();
+                    let _ = self.pipeline.finish_from_capsule(Some(sid)).await;
+                    self.settle(50).await;
+                    self.wait_for_idle().await;
+                    self.record_step("stop_from_capsule", b2).await;
+                }
+
+                // 12: NoSpeech (heard_audio = false) -> silent row
+                12 => {
+                    self.ports.audio.push_script(CaptureScript {
+                        startup_error: None,
+                        auto_ready: true,
+                        initial_heard_audio: false,
+                    });
+                    self.ports.stt.push_script(ScriptedSttBehavior {
+                        disconnect_mode: SttDisconnectMode::Empty,
+                        ..ScriptedSttBehavior::default()
+                    });
+                    let _ = self.pipeline.start().await;
+                    self.record_step("start_no_speech", before).await;
+                    self.push_chunks_and_settle(2, round as u8).await;
+                    let b2 = self.pipeline.current_state();
+                    let _ = self.pipeline.stop().await;
+                    self.settle(50).await;
+                    self.wait_for_idle().await;
+                    self.record_step("stop_no_speech", b2).await;
+                }
+
+                // 13: Cloud RetryAudio::for_cloud + polish_enabled toggle
+                _ => {
+                    {
+                        let mut cfg = self.ports.config.lock().unwrap();
+                        cfg.stt_provider = "cloud".to_string();
+                        cfg.polish_enabled = true;
+                    }
+                    self.ports.audio.push_script(CaptureScript::default());
+                    self.ports.stt.push_script(ScriptedSttBehavior {
+                        disconnect_mode: SttDisconnectMode::Error(
+                            "simulated cloud 503".to_string(),
+                        ),
+                        retain_retry_audio_on_failure: true,
+                        use_cloud_retry_audio: true,
+                        ..ScriptedSttBehavior::default()
+                    });
+                    let _ = self.pipeline.start().await;
+                    self.record_step("start_cloud_polish", before).await;
+                    self.push_chunks_and_settle(2, round as u8).await;
+                    let b2 = self.pipeline.current_state();
+                    let _ = self.pipeline.stop().await;
+                    self.settle(50).await;
+                    self.wait_for_idle().await;
+                    self.record_step("stop_cloud_polish", b2).await;
+                    {
+                        let mut cfg = self.ports.config.lock().unwrap();
+                        cfg.stt_provider = "openai-whisper".to_string();
+                        cfg.polish_enabled = false;
+                    }
+                }
             }
 
             self.assert_step_invariants().await;
@@ -1054,13 +1258,16 @@ impl SimHarness {
     }
 
     async fn push_chunks_and_settle(&self, count: usize, salt: u8) {
+        let mut sent_bytes = 0usize;
         if let Some(ctrl) = self.ports.audio.active_control() {
             for i in 0..count {
-                let _ = ctrl
-                    .send_chunk(Self::synthetic_pcm_chunk(salt.wrapping_add(i as u8)))
-                    .await;
+                let chunk = Self::synthetic_pcm_chunk(salt.wrapping_add(i as u8));
+                sent_bytes += chunk.len();
+                let _ = ctrl.send_chunk(chunk).await;
             }
         }
+        // Account for an optional extra chunk (e.g., capture error tail chunk in scenario 5)
+        self.note_session_pcm_bytes(sent_bytes + 640);
         self.settle(40).await;
     }
 }
@@ -1070,8 +1277,8 @@ impl SimHarness {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
-async fn seeded_faulted_schedules_preserve_invariants_across_100_seeds() {
-    for seed in 1u64..=100 {
+async fn seeded_faulted_schedules_preserve_invariants_across_220_seeds() {
+    for seed in 1u64..=220 {
         let mut sim = SimHarness::new(seed);
         sim.run_faulted_schedule(6).await;
     }
@@ -2237,6 +2444,493 @@ async fn selected_text_enabled_completes_on_current_thread_runtime_without_panic
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].raw_text, "selected text safe");
     sim.record_step("selected_text_current_thread", PipelineState::Idle)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_join_races_stop_abort_dismiss_deadline_capsule_and_preparing_cancel() {
+    let mut sim = SimHarness::new(2001);
+
+    // 1. Mid-Preparing abort (auto_ready: false — capture never signals ready)
+    sim.ports.audio.push_script(CaptureScript {
+        startup_error: None,
+        auto_ready: false,
+        initial_heard_audio: false,
+    });
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        connect_delay_ms: 40,
+        ..ScriptedSttBehavior::default()
+    });
+    let p_start = sim.pipeline.clone();
+    let p_abort = sim.pipeline.clone();
+    let _ = tokio::join!(p_start.start(), async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        p_abort.abort();
+    });
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+    sim.record_step("mid_preparing_abort", PipelineState::Preparing)
+        .await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+
+    // 2. Concurrent stop() + abort() during Transcribing (disconnect_delay_ms > 0)
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_delay_ms: 30,
+        disconnect_mode: SttDisconnectMode::Text("raced stop abort".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start for stop+abort");
+    sim.push_chunks_and_settle(2, 1).await;
+    let p_stop = sim.pipeline.clone();
+    let p_abort = sim.pipeline.clone();
+    let _ = tokio::join!(p_stop.stop(), async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        p_abort.abort();
+    });
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+    sim.record_step("join_stop_abort_transcribing", PipelineState::Recording)
+        .await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+
+    // 3. Concurrent stop() + dismiss() during Transcribing
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_delay_ms: 30,
+        disconnect_mode: SttDisconnectMode::Text("raced stop dismiss".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start for stop+dismiss");
+    sim.push_chunks_and_settle(2, 2).await;
+    let p_stop = sim.pipeline.clone();
+    let p_dismiss = sim.pipeline.clone();
+    let _ = tokio::join!(p_stop.stop(), async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        p_dismiss.dismiss();
+    });
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+    sim.record_step("join_stop_dismiss_transcribing", PipelineState::Recording)
+        .await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+
+    // 4. Concurrent stop() + deadline firing simultaneously
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_delay_ms: 20,
+        disconnect_mode: SttDisconnectMode::Text("raced stop deadline".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start for stop+deadline");
+    sim.push_chunks_and_settle(2, 3).await;
+    tokio::time::advance(Duration::from_secs(599)).await;
+    let p_stop = sim.pipeline.clone();
+    let _ = tokio::join!(p_stop.stop(), tokio::time::advance(Duration::from_secs(5)));
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+    sim.record_step("join_stop_deadline", PipelineState::Recording)
+        .await;
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Idle);
+
+    // 5. abort() -> immediate start() + stop_from_capsule(stale vs active session)
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior::default());
+    sim.pipeline.start().await.expect("start before abort");
+    let stale_sid = sim.pipeline.active_stt_session_id();
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("capsule stopped active".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.abort();
+    sim.pipeline
+        .start()
+        .await
+        .expect("immediate start after abort");
+    let active_sid = sim.pipeline.active_stt_session_id();
+    assert!(active_sid > stale_sid);
+    sim.push_chunks_and_settle(2, 4).await;
+
+    // Stale session id must be ignored by stop_from_capsule
+    sim.pipeline
+        .finish_from_capsule(Some(stale_sid))
+        .await
+        .expect("stale capsule stop ignored");
+    assert_eq!(sim.pipeline.current_state(), PipelineState::Recording);
+
+    // Active session id must stop cleanly
+    sim.pipeline
+        .finish_from_capsule(Some(active_sid))
+        .await
+        .expect("active capsule stop");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+    sim.record_step("abort_restart_and_capsule_stop", PipelineState::Recording)
+        .await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert!(
+        rows.iter().any(|r| r.raw_text == "capsule stopped active"),
+        "expected active capsule stop transcript in history"
+    );
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn streaming_transcript_events_and_empty_recv_spin_guard_under_load() {
+    let mut sim = SimHarness::new(2002);
+
+    // 1. Streaming Partial + Final + SpeechStarted/Ended + 10 consecutive Ok(None) empty recvs
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        recv_events: vec![
+            TranscriptEvent::SpeechStarted,
+            TranscriptEvent::Partial {
+                text: "hel".to_string(),
+            },
+            TranscriptEvent::Final {
+                text: "hello".to_string(),
+                confidence: 0.95,
+            },
+            TranscriptEvent::Final {
+                text: "world".to_string(),
+                confidence: 0.95,
+            },
+            TranscriptEvent::SpeechEnded,
+        ],
+        empty_recv_count: 10,
+        disconnect_mode: SttDisconnectMode::Empty,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start streaming");
+    sim.push_chunks_and_settle(3, 5).await;
+    sim.pipeline.stop().await.expect("stop streaming");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+
+    let events = sim.ports.events.drain_events();
+    assert!(
+        events.iter().any(|(name, _)| name == "stt:partial"),
+        "expected stt:partial event"
+    );
+    assert!(
+        events.iter().any(|(name, _)| name == "stt:final"),
+        "expected stt:final event"
+    );
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].raw_text.trim(), "hello world");
+
+    // 2. TranscriptEvent::Error during recording retains RetryAudio and saves failed take
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        recv_after_chunks: 2,
+        recv_events: vec![TranscriptEvent::Error {
+            message: "stream protocol error".to_string(),
+        }],
+        retain_retry_audio_on_failure: true,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start error event");
+    sim.push_chunks_and_settle(2, 6).await;
+    sim.pipeline.stop().await.expect("stop after error event");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+    assert!(sim.pipeline.has_retry_audio());
+
+    sim.record_step("streaming_and_spin_guard", PipelineState::Idle)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_speech_cloud_retry_polish_and_privacy_toggles() {
+    let mut sim = SimHarness::new(2003);
+
+    // 1. NoSpeech (initial_heard_audio: false, empty disconnect) -> saves silent row with audio
+    sim.ports.audio.push_script(CaptureScript {
+        startup_error: None,
+        auto_ready: true,
+        initial_heard_audio: false,
+    });
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Empty,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start no speech");
+    sim.push_chunks_and_settle(2, 1).await;
+    sim.pipeline.stop().await.expect("stop no speech");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].output_status.as_deref(),
+        Some(storage::HISTORY_STATUS_SILENT)
+    );
+    assert!(rows[0].has_audio);
+
+    // 2. Cloud STT + RetryAudio::for_cloud + polish_enabled: true (graceful fallback without LLM key)
+    {
+        let mut cfg = sim.ports.config.lock().unwrap();
+        cfg.stt_provider = "cloud".to_string();
+        cfg.polish_enabled = true;
+    }
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Error("cloud transient 502".to_string()),
+        retain_retry_audio_on_failure: true,
+        use_cloud_retry_audio: true,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start cloud");
+    sim.push_chunks_and_settle(2, 2).await;
+    sim.pipeline.stop().await.expect("stop cloud");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+    assert!(sim.pipeline.has_retry_audio());
+    assert!(sim.pipeline.retry_audio_credentials_stripped());
+
+    // Replay cloud RetryAudio cleanly
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("cloud retried ok".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    let replayed = sim
+        .pipeline
+        .retry_transcription()
+        .await
+        .expect("cloud retry_transcription");
+    assert_eq!(replayed, "cloud retried ok");
+    assert!(!sim.pipeline.has_retry_audio());
+
+    // 3. Privacy toggle: save_recording_audio = false saves transcript without audio blob
+    {
+        let mut cfg = sim.ports.config.lock().unwrap();
+        cfg.stt_provider = "openai-whisper".to_string();
+        cfg.polish_enabled = false;
+        cfg.save_recording_audio = false;
+    }
+    *sim.ports.privacy.lock().unwrap() = Some((HistoryRetentionPolicy::default(), false));
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("text without audio".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start no audio archive");
+    sim.push_chunks_and_settle(2, 3).await;
+    sim.pipeline.stop().await.expect("stop no audio archive");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+
+    let rows = sim.ports.history.list(20, 0).await.expect("list history");
+    let no_audio_row = rows
+        .iter()
+        .find(|r| r.raw_text == "text without audio")
+        .expect("saved text without audio");
+    assert!(!no_audio_row.has_audio);
+
+    // 4. Privacy toggle: history_enabled = false persists no row at all
+    sim.ports.config.lock().unwrap().history_enabled = false;
+    *sim.ports.privacy.lock().unwrap() = Some((
+        HistoryRetentionPolicy {
+            enabled: false,
+            ..HistoryRetentionPolicy::default()
+        },
+        false,
+    ));
+    let count_before = sim.ports.history.list(50, 0).await.unwrap().len();
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("ephemeral private text".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start private");
+    sim.push_chunks_and_settle(2, 4).await;
+    sim.pipeline.stop().await.expect("stop private");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+    assert_eq!(
+        sim.ports.history.list(50, 0).await.unwrap().len(),
+        count_before
+    );
+
+    sim.record_step("no_speech_cloud_polish_privacy", PipelineState::Idle)
+        .await;
+    sim.assert_final_invariants().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn double_recovery_idempotency_and_silent_or_ask_rows() {
+    let mut sim = SimHarness::new(2004);
+
+    // 1. Seed a dismissed row and recover it twice — second call must be rejected cleanly
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior::default());
+    sim.pipeline.start().await.expect("start dismissed");
+    sim.push_chunks_and_settle(2, 11).await;
+    sim.pipeline.dismiss();
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+
+    let dismissed_id = sim.ports.history.list(20, 0).await.unwrap()[0].id;
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("first recovery".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline
+        .recover_unfinished_take(dismissed_id)
+        .await
+        .expect("first recover_unfinished_take ok");
+    let second_recover = sim.pipeline.recover_unfinished_take(dismissed_id).await;
+    assert!(
+        second_recover.is_err(),
+        "second recover_unfinished_take on already-recovered row must fail cleanly"
+    );
+    assert_eq!(
+        sim.ports
+            .history
+            .get(dismissed_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .raw_text,
+        "first recovery"
+    );
+
+    // 2. Seed a recognition_failed row and call retry_history_transcription twice
+    sim.ports.audio.push_script(CaptureScript::default());
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Empty,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start failed");
+    sim.push_chunks_and_settle(2, 12).await;
+    sim.pipeline.stop().await.expect("stop failed");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+
+    let failed_id = sim
+        .ports
+        .history
+        .list(20, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.output_status.as_deref() == Some(storage::HISTORY_STATUS_RECOGNITION_FAILED))
+        .expect("failed row")
+        .id;
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("first history retry".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    assert_eq!(
+        sim.pipeline
+            .retry_history_transcription(failed_id)
+            .await
+            .expect("first retry_history_transcription ok"),
+        "first history retry"
+    );
+    // Second retry_history_transcription on completed row must not overwrite raw_text
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Text("second retry should not overwrite".to_string()),
+        ..ScriptedSttBehavior::default()
+    });
+    let _ = sim.pipeline.retry_history_transcription(failed_id).await;
+    assert_eq!(
+        sim.ports
+            .history
+            .get(failed_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .raw_text,
+        "first history retry"
+    );
+
+    // 3. Seed a silent row — recover_unfinished_take must reject it (only dismissed/recognition_failed)
+    sim.ports.audio.push_script(CaptureScript {
+        startup_error: None,
+        auto_ready: true,
+        initial_heard_audio: false,
+    });
+    sim.ports.stt.push_script(ScriptedSttBehavior {
+        disconnect_mode: SttDisconnectMode::Empty,
+        ..ScriptedSttBehavior::default()
+    });
+    sim.pipeline.start().await.expect("start silent");
+    sim.push_chunks_and_settle(2, 13).await;
+    sim.pipeline.stop().await.expect("stop silent");
+    sim.settle(50).await;
+    sim.wait_for_idle().await;
+
+    let silent_id = sim
+        .ports
+        .history
+        .list(20, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.output_status.as_deref() == Some(storage::HISTORY_STATUS_SILENT))
+        .expect("silent row")
+        .id;
+    assert!(
+        sim.pipeline
+            .recover_unfinished_take(silent_id)
+            .await
+            .is_err(),
+        "recover_unfinished_take must reject silent rows"
+    );
+
+    // 4. Seed an ask-mode dismissed row — recover_unfinished_take must reject ask rows
+    let ask_wav = opentypeless_lib::stt::whisper_compat::WhisperCompatProvider::build_wav(
+        &[1, 0, 2, 0],
+        16000,
+    );
+    let ask_entry = storage::HistoryEntry {
+        id: 0,
+        created_at: "2026-01-01T00:00:00".to_string(),
+        context_profile_id: "default".to_string(),
+        context_label: "Test".to_string(),
+        context_icon_key: String::new(),
+        context_family: opentypeless_lib::app_detector::types::ContextFamily::General,
+        browser_access_status:
+            opentypeless_lib::app_detector::types::BrowserAccessStatus::NotApplicable,
+        provider_kind: storage::HistoryProviderKind::Byok,
+        raw_text: String::new(),
+        polished_text: String::new(),
+        language: None,
+        duration_ms: Some(100),
+        active_scene_id: None,
+        active_scene_source: None,
+        active_scene_name: None,
+        active_scene_prompt_chars: None,
+        active_scene_prompt_truncated: false,
+        output_status: Some(storage::HISTORY_STATUS_DISMISSED.to_string()),
+        output_error: None,
+        mode: "ask".to_string(),
+        answer_text: None,
+        ask_intent: None,
+        citations: None,
+        citation_supports: None,
+        has_audio: true,
+    };
+    let ask_id = sim
+        .ports
+        .history
+        .add_with_audio(ask_entry, &HistoryRetentionPolicy::default(), Some(ask_wav))
+        .await
+        .expect("insert ask row")
+        .expect("ask row id");
+    assert!(
+        sim.pipeline.recover_unfinished_take(ask_id).await.is_err(),
+        "recover_unfinished_take must reject ask-mode rows"
+    );
+
+    sim.record_step("double_recovery_and_silent_ask_rows", PipelineState::Idle)
         .await;
     sim.assert_final_invariants().await;
 }
