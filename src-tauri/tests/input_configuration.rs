@@ -1082,3 +1082,79 @@ fn physical_release_before_recovery_snapshot_dismisses_the_owned_guide_once() {
     assert!(runtime.observe_physical_keys(Some(Vec::new())).is_empty());
     assert_eq!(runtime.session_id(), None);
 }
+
+#[test]
+fn trusted_release_retires_finished_hold_ask_and_auto_presses_before_new_installation() {
+    for (role, mode, finishing_press) in [
+        (VoiceRole::Dictation, InputMode::Hold, false),
+        (VoiceRole::Ask, InputMode::Auto, false),
+        (VoiceRole::Dictation, InputMode::Auto, true),
+    ] {
+        let mut runtime = InputConfiguration::<String, String>::default();
+        let target = InputBinding {
+            role,
+            binding_id: "Fn".into(),
+            mode,
+            revision: 0,
+        };
+        runtime.stage_installation(1, "old".into(), vec![target], vec!["Fn".into()]);
+        assert!(runtime.publish_saved(1, &"old".into(), "old-config".into()));
+        let initial = runtime.press_committed("Fn", role, 10);
+        let session_id = if initial.is_empty() {
+            let actions = runtime.release("Fn", 20);
+            let [InputAction::Start { session_id, .. }] = actions.as_slice() else {
+                panic!("expected initial auto start");
+            };
+            *session_id
+        } else {
+            let [InputAction::Start { session_id, .. }] = initial.as_slice() else {
+                panic!("expected initial recording");
+            };
+            *session_id
+        };
+        runtime.ready(session_id);
+        if finishing_press {
+            runtime.press_committed("Fn", role, 30);
+        }
+        assert!(runtime.finish(session_id));
+        runtime.suspend();
+        assert!(runtime.reserve_installation().is_none());
+        runtime.observe_physical_keys(Some(Vec::new()));
+        assert!(runtime.resume());
+        assert!(runtime.reserve_installation().is_some());
+    }
+}
+
+#[test]
+fn blocked_installation_press_blocks_reinstallation_and_reservation_until_release() {
+    for recover_via_snapshot in [false, true] {
+        let mut runtime = InputConfiguration::<String, String>::default();
+        runtime.stage_installation(
+            1,
+            "toggle".into(),
+            vec![binding(InputMode::Toggle)],
+            vec!["Fn".into()],
+        );
+        assert!(runtime.publish_saved_revision(1, 1, &"toggle".into(), "original".into()));
+        let reservation = runtime.reserve_installation().unwrap();
+        assert!(runtime
+            .press_committed("Fn", VoiceRole::Dictation, 10)
+            .is_empty());
+        assert!(runtime.release_installation(reservation));
+        assert!(runtime.requires_release_observation());
+        assert!(!runtime.needs_installation(&"hold".into()));
+        assert!(runtime.reserve_installation().is_none());
+        if recover_via_snapshot {
+            runtime.observe_physical_keys(Some(vec![63]));
+            assert!(runtime.requires_release_observation());
+            assert!(!runtime.needs_installation(&"hold".into()));
+            assert!(runtime.reserve_installation().is_none());
+            runtime.observe_physical_keys(Some(Vec::new()));
+        } else {
+            assert!(runtime.release("Fn", 20).is_empty());
+        }
+        assert!(!runtime.requires_release_observation());
+        assert!(runtime.needs_installation(&"hold".into()));
+        assert!(runtime.reserve_installation().is_some());
+    }
+}

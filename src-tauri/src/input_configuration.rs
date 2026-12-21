@@ -63,6 +63,7 @@ impl<Fingerprint: PartialEq + Clone, Config> InputConfiguration<Fingerprint, Con
     pub fn reserve_installation(&mut self) -> Option<u64> {
         if self.stopped
             || self.installation_reservation.is_some()
+            || !self.installation_blocked_bindings.is_empty()
             || self.session.session_id().is_some()
             || self.session.press_id().is_some()
         {
@@ -178,6 +179,7 @@ impl<Fingerprint: PartialEq + Clone, Config> InputConfiguration<Fingerprint, Con
     pub fn needs_installation(&self, fingerprint: &Fingerprint) -> bool {
         !self.stopped
             && self.installation_reservation.is_none()
+            && self.installation_blocked_bindings.is_empty()
             && self.session.permits_reconfiguration()
             && self.installation.as_ref().is_none_or(|installation| {
                 !installation.valid || &installation.fingerprint != fingerprint

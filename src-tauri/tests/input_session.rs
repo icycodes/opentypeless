@@ -1575,3 +1575,166 @@ fn combo_takeover_does_not_replace_an_active_recording() {
         vec![InputAction::Stop { session_id }]
     );
 }
+
+#[test]
+fn finished_press_across_all_modes_is_suppressed_and_clears_on_suspend_release() {
+    for (role, mode, finishing_press) in [
+        (VoiceRole::Dictation, InputMode::Hold, false),
+        (VoiceRole::Ask, InputMode::Auto, false),
+        (VoiceRole::Ask, InputMode::Hold, false),
+        (VoiceRole::Dictation, InputMode::Auto, true),
+        (VoiceRole::Dictation, InputMode::Toggle, true),
+    ] {
+        for suspend_before_finish in [false, true] {
+            let mut runtime = InputSession::default();
+            let target = InputBinding {
+                role,
+                binding_id: "Fn".into(),
+                mode,
+                revision: 1,
+            };
+            runtime.commit_bindings(1, vec![target]);
+            runtime.confirm_installation(1);
+            let initial = runtime.press_committed("Fn", role, 10);
+            let session_id = if initial.is_empty() {
+                start_id(&runtime.release("Fn", 30))
+            } else {
+                let session_id = start_id(&initial);
+                if finishing_press {
+                    runtime.release("Fn", 30);
+                }
+                session_id
+            };
+            runtime.ready(session_id);
+            if finishing_press {
+                runtime.press_committed("Fn", role, 50);
+            }
+            if suspend_before_finish {
+                runtime.suspend();
+            }
+            assert!(runtime.finish(session_id));
+            assert!(runtime.press_id().is_some());
+            assert!(runtime.owns_suppressed_release("Fn", role));
+            if !suspend_before_finish {
+                runtime.suspend();
+            }
+            assert!(runtime.observe_physical_keys(Some(Vec::new())).is_empty());
+            assert!(runtime.resume());
+            assert!(runtime.press_id().is_none());
+            assert!(runtime.permits_reconfiguration());
+            let next = runtime.press_committed("Fn", role, 100);
+            if mode == InputMode::Auto && role != VoiceRole::Ask {
+                assert!(next.is_empty());
+                assert!(matches!(
+                    runtime.release("Fn", 120).as_slice(),
+                    [InputAction::Start { .. }]
+                ));
+            } else {
+                assert!(matches!(next.as_slice(), [InputAction::Start { .. }]));
+            }
+        }
+    }
+}
+
+#[test]
+fn combo_takeover_preserves_base_auto_press_when_pending_bindings_await_release() {
+    for snapshot in [Some(vec![63]), None] {
+        let mut runtime = InputSession::default();
+        let translation = InputBinding {
+            role: VoiceRole::Translate,
+            binding_id: "Fn+LeftShift".into(),
+            ..binding(InputMode::Auto, 1)
+        };
+        runtime.commit_bindings(1, vec![binding(InputMode::Auto, 1), translation]);
+        runtime.confirm_installation(1);
+        assert!(runtime
+            .press_committed("Fn", VoiceRole::Dictation, 10)
+            .is_empty());
+        let press_id = runtime.press_id().unwrap();
+        assert_eq!(
+            runtime.long_press_due(press_id, 610),
+            vec![InputAction::ShowGuide { press_id }]
+        );
+        assert!(runtime.observe_physical_keys(snapshot).is_empty());
+        assert!(runtime.commit_bindings(2, vec![binding(InputMode::Toggle, 2)]));
+        assert!(runtime.confirm_installation(2));
+        assert_eq!(runtime.active_revision(), Some(1));
+        assert_eq!(runtime.pending_revision(), Some(2));
+        assert!(runtime
+            .press_combo_committed("Fn", "Fn+LeftShift", VoiceRole::Translate, 650)
+            .is_empty());
+        assert_eq!(runtime.press_id(), Some(press_id));
+        assert!(runtime.owns_press_binding("Fn", VoiceRole::Dictation));
+        assert_eq!(
+            runtime.release("Fn", 700),
+            vec![InputAction::HideGuide { press_id }]
+        );
+        assert!(runtime.press_id().is_none());
+        assert!(runtime.observe_physical_keys(Some(Vec::new())).is_empty());
+        assert_eq!(runtime.active_revision(), Some(2));
+        assert_eq!(runtime.pending_revision(), None);
+    }
+}
+
+#[test]
+fn suspend_release_observed_before_finish_clears_press_without_premature_retire() {
+    for resume_before_finish in [false, true] {
+        for (role, mode) in [
+            (VoiceRole::Dictation, InputMode::Hold),
+            (VoiceRole::Ask, InputMode::Auto),
+            (VoiceRole::Dictation, InputMode::Toggle),
+        ] {
+            let mut runtime = InputSession::default();
+            let target = InputBinding {
+                role,
+                binding_id: "Fn".into(),
+                mode,
+                revision: 1,
+            };
+            runtime.commit_bindings(1, vec![target]);
+            runtime.confirm_installation(1);
+            let session_id = start_id(&runtime.press_committed("Fn", role, 10));
+            runtime.ready(session_id);
+            runtime.suspend();
+            assert!(runtime.observe_physical_keys(Some(vec![63])).is_empty());
+            assert!(runtime.press_id().is_some());
+            assert!(runtime.observe_physical_keys(Some(Vec::new())).is_empty());
+            assert_eq!(runtime.session_id(), Some(session_id));
+            if resume_before_finish {
+                assert!(runtime.resume());
+                assert!(runtime.finish(session_id));
+            } else {
+                assert!(runtime.finish(session_id));
+                assert!(runtime.resume());
+            }
+            assert!(runtime.press_id().is_none());
+            assert!(runtime.permits_reconfiguration());
+            assert!(matches!(
+                runtime.press_committed("Fn", role, 100).as_slice(),
+                [InputAction::Start { .. }]
+            ));
+        }
+    }
+
+    // Without an empty snapshot (or with a still-held key), finish must not prematurely clear press.
+    for snapshot in [None, Some(Some(vec![63])), Some(None)] {
+        let mut runtime = InputSession::default();
+        runtime.commit_bindings(1, vec![binding(InputMode::Hold, 1)]);
+        runtime.confirm_installation(1);
+        let session_id = start_id(&runtime.press_committed("Fn", VoiceRole::Dictation, 10));
+        runtime.ready(session_id);
+        runtime.suspend();
+        if let Some(keys) = snapshot {
+            assert!(runtime.observe_physical_keys(keys).is_empty());
+        }
+        assert!(runtime.finish(session_id));
+        assert!(runtime.press_id().is_some());
+        assert!(runtime.requires_release_observation());
+        assert!(runtime.resume());
+        assert!(runtime.press_id().is_some());
+        assert!(runtime.requires_release_observation());
+        assert!(runtime.observe_physical_keys(Some(Vec::new())).is_empty());
+        assert!(runtime.press_id().is_none());
+        assert!(runtime.permits_reconfiguration());
+    }
+}

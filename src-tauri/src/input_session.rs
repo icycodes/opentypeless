@@ -188,6 +188,7 @@ impl InputSession {
         if self.stopped
             || self.suspended
             || self.session.is_some()
+            || self.release_barrier_blocks_new_press()
             || !self.press.as_ref().is_some_and(|press| {
                 press.binding.binding_id == parent_binding_id
                     && press.binding.mode == InputMode::Auto
@@ -396,10 +397,7 @@ impl InputSession {
         if self.stopped || self.suspended || self.press.is_some() {
             return Vec::new();
         }
-        if self.session.is_none()
-            && (self.resume_release_required
-                || (self.pending_bindings.is_some() && !self.physical_release_confirmed()))
-        {
+        if self.session.is_none() && self.release_barrier_blocks_new_press() {
             return Vec::new();
         }
         let effective_binding = match self.session.as_ref() {
@@ -609,6 +607,8 @@ impl InputSession {
         self.suspended = true;
         self.resume_release_required = true;
         if let Some(press) = self.press.as_mut() {
+            self.physical_keys = Some(None);
+            press.monitor_release_required = true;
             if press.session_id.is_none() {
                 press.suppressed = true;
             }
@@ -677,11 +677,11 @@ impl InputSession {
             return false;
         }
         self.session = None;
-        if let Some(press) = self.press.as_mut().filter(|press| {
-            (press.release_binding.is_some()
-                || press.started_session && press.binding.mode == InputMode::Toggle)
-                && press.session_id == Some(session_id)
-        }) {
+        if let Some(press) = self
+            .press
+            .as_mut()
+            .filter(|press| press.session_id == Some(session_id))
+        {
             press.session_id = None;
             press.suppressed = true;
         }
@@ -780,6 +780,11 @@ impl InputSession {
             Some(Some(keys)) => keys.is_empty(),
             Some(None) => false,
         }
+    }
+
+    fn release_barrier_blocks_new_press(&self) -> bool {
+        self.resume_release_required
+            || (self.pending_bindings.is_some() && !self.physical_release_confirmed())
     }
 
     fn start(&mut self, binding: InputBinding) -> Vec<InputAction> {
