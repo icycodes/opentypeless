@@ -287,6 +287,17 @@ impl HotkeySupervisor {
         }
     }
 
+    pub fn failed_recovery_capture(&self) -> Option<crate::shortcut_lease::CaptureLease> {
+        let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.state == HotkeySupervisorState::Failed
+            && guard.retry_attempts <= HOTKEY_SUPERVISOR_FAST_RETRY_LIMIT
+        {
+            guard.capture.failed_released_capture()
+        } else {
+            None
+        }
+    }
+
     pub fn observe_release_for_recovery(&self, generation: u64, pressed: Option<bool>) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if guard.generation != generation
@@ -401,6 +412,7 @@ impl HotkeySupervisor {
         }
         let lease_generation = guard.capture.begin_resume(capture_id)?;
         guard.bindings = None;
+        guard.native_permission_blocked = false;
         guard.state = HotkeySupervisorState::Starting;
         Ok((lease_generation, guard.generation))
     }
@@ -471,6 +483,7 @@ impl HotkeySupervisor {
         let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if guard.state != HotkeySupervisorState::Failed
             || guard.retry_attempts > HOTKEY_SUPERVISOR_FAST_RETRY_LIMIT
+            || !guard.capture.actions_allowed()
         {
             return None;
         }
@@ -515,8 +528,11 @@ impl HotkeySupervisor {
         let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if matches!(
             guard.state,
-            HotkeySupervisorState::Stopped | HotkeySupervisorState::WaitingRelease
-        ) {
+            HotkeySupervisorState::Disabled
+                | HotkeySupervisorState::WaitingRelease
+                | HotkeySupervisorState::Stopped
+        ) || !guard.capture.actions_allowed()
+        {
             return guard.generation;
         }
         guard.generation = guard.generation.saturating_add(1);

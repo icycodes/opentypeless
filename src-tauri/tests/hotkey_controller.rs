@@ -1932,3 +1932,128 @@ fn reconfiguration_does_not_reset_an_independent_press_tracker() {
     let startup = include_str!("../src/lib.rs");
     assert!(!startup.contains("app.manage(hotkey::AutoPressTracker"));
 }
+
+#[test]
+fn temporary_capture_recovery_failure_exposes_failed_recovery_capture_for_retry() {
+    let controller = HotkeySupervisor::default();
+    controller.acquire_capture("main", "editor").unwrap();
+    let (lease, generation) = controller.begin_capture_resume(Some("editor")).unwrap();
+    assert!(controller.fail_capture_recovery(
+        generation,
+        lease,
+        "Input installation is waiting for the active session".into(),
+        hotkey_controller::RecoveryFailure::Temporary,
+        || {}
+    ));
+    assert_eq!(controller.snapshot().state, HotkeySupervisorState::Failed);
+    assert!(!controller.capture_allows_registration());
+    assert_eq!(controller.begin_retry_registration_attempt(), None);
+
+    let recovery = controller.failed_recovery_capture().unwrap();
+    assert_eq!(recovery.capture_id, "editor");
+    assert_eq!(recovery.generation, lease.unwrap());
+
+    let (retry_lease, retry_generation) = controller
+        .begin_capture_resume(Some(&recovery.capture_id))
+        .unwrap();
+    assert_eq!(retry_lease, lease);
+    assert!(controller.failed_recovery_capture().is_none());
+    assert!(controller.confirm_capture_released(retry_lease.unwrap(), Some(false)));
+    assert!(controller.finish_capture_registration(retry_generation, retry_lease, None, || {}));
+    assert_eq!(
+        controller.snapshot().state,
+        HotkeySupervisorState::Installed
+    );
+    assert!(controller.actions_allowed());
+    assert!(controller.capture_allows_registration());
+    assert!(controller.failed_recovery_capture().is_none());
+}
+
+#[test]
+fn capture_registration_failure_retries_via_failed_recovery_capture_until_limit_and_focus_reset() {
+    use hotkey_controller::HOTKEY_SUPERVISOR_FAST_RETRY_LIMIT;
+
+    let controller = HotkeySupervisor::default();
+    let non_capture_generation = controller.begin_registration_attempt();
+    controller.record_registration_failure(non_capture_generation, "startup failure".into());
+    assert!(controller.failed_recovery_capture().is_none());
+
+    controller.acquire_capture("main", "editor").unwrap();
+    let (lease, generation) = controller.begin_capture_resume(Some("editor")).unwrap();
+    assert!(controller.confirm_capture_released(lease.unwrap(), Some(false)));
+    assert!(controller.finish_capture_registration(
+        generation,
+        lease,
+        Some("install failed".into()),
+        || {}
+    ));
+    assert_eq!(controller.snapshot().state, HotkeySupervisorState::Failed);
+    assert!(!controller.capture_allows_registration());
+    assert_eq!(controller.begin_retry_registration_attempt(), None);
+
+    for _ in 0..HOTKEY_SUPERVISOR_FAST_RETRY_LIMIT {
+        let recovery = controller.failed_recovery_capture().unwrap();
+        assert_eq!(recovery.capture_id, "editor");
+        assert_eq!(recovery.generation, lease.unwrap());
+        let (retry_lease, retry_generation) = controller
+            .begin_capture_resume(Some(&recovery.capture_id))
+            .unwrap();
+        assert!(controller.confirm_capture_released(retry_lease.unwrap(), Some(false)));
+        assert!(controller.finish_capture_registration(
+            retry_generation,
+            retry_lease,
+            Some("still failing".into()),
+            || {}
+        ));
+    }
+
+    assert!(controller.failed_recovery_capture().is_none());
+    assert_eq!(controller.next_retry_delay(), None);
+
+    assert!(controller.retry_failed_on_focus());
+    let recovery = controller.failed_recovery_capture().unwrap();
+    assert_eq!(recovery.capture_id, "editor");
+    assert_eq!(recovery.generation, lease.unwrap());
+
+    controller.acquire_capture("main", "replacement").unwrap();
+    assert!(controller.failed_recovery_capture().is_none());
+}
+
+#[test]
+fn settings_change_cannot_overwrite_disabled_or_active_capture_state() {
+    let controller = HotkeySupervisor::default();
+    let disabled_generation = controller.disable();
+    let disabled = controller.snapshot();
+    assert_eq!(disabled.state, HotkeySupervisorState::Disabled);
+    assert_eq!(controller.wake_for_settings_change(), disabled_generation);
+    assert_eq!(controller.snapshot(), disabled);
+    assert!(!controller.actions_allowed());
+
+    controller.acquire_capture("main", "editor").unwrap();
+    let capturing = controller.snapshot();
+    assert_eq!(capturing.state, HotkeySupervisorState::Disabled);
+    assert_eq!(controller.wake_for_settings_change(), capturing.generation);
+    assert_eq!(controller.snapshot(), capturing);
+    assert_eq!(controller.current_capture().unwrap().capture_id, "editor");
+
+    let (lease, generation) = controller.begin_capture_resume(Some("editor")).unwrap();
+    let resuming = controller.snapshot();
+    assert_eq!(controller.wake_for_settings_change(), generation);
+    assert_eq!(controller.snapshot(), resuming);
+
+    assert!(controller.confirm_capture_released(lease.unwrap(), Some(false)));
+    assert!(controller.finish_capture_registration(
+        generation,
+        lease,
+        Some("install failed".into()),
+        || {}
+    ));
+    let failed = controller.snapshot();
+    assert_eq!(failed.state, HotkeySupervisorState::Failed);
+    assert_eq!(controller.wake_for_settings_change(), failed.generation);
+    assert_eq!(controller.snapshot(), failed);
+    assert_eq!(
+        controller.failed_recovery_capture().unwrap().capture_id,
+        "editor"
+    );
+}
