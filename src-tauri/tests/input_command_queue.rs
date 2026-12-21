@@ -444,3 +444,341 @@ async fn shutdown_rejects_commands_and_drops_pending_work() {
     queue.flush().await.unwrap();
     assert_eq!(*events.lock().unwrap(), ["start"]);
 }
+
+#[tokio::test]
+async fn capacity_limit_applies_backpressure_and_recovers_after_drain() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let worker_entered = entered.clone();
+    let worker_release = release.clone();
+    let worker_events = events.clone();
+    let queue = InputCommandQueue::new(2, move |command: u64| {
+        let entered = worker_entered.clone();
+        let release = worker_release.clone();
+        let events = worker_events.clone();
+        async move {
+            if command == 0 {
+                entered.notify_one();
+                release.notified().await;
+            }
+            events.lock().unwrap().push(command);
+        }
+    });
+
+    queue.submit(0).unwrap();
+    entered.notified().await;
+    queue.submit(1).unwrap();
+    queue.submit(2).unwrap();
+    assert_eq!(
+        queue.submit(3),
+        Err("Input command queue is unavailable or full")
+    );
+
+    release.notify_one();
+    queue.flush().await.unwrap();
+    assert_eq!(*events.lock().unwrap(), [0, 1, 2]);
+
+    queue.submit(4).unwrap();
+    queue.flush().await.unwrap();
+    assert_eq!(*events.lock().unwrap(), [0, 1, 2, 4]);
+}
+
+#[tokio::test]
+async fn invalidation_drops_full_backlog_and_restores_capacity_for_new_generation() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let worker_entered = entered.clone();
+    let worker_release = release.clone();
+    let worker_events = events.clone();
+    let queue = InputCommandQueue::new(3, move |command: u64| {
+        let entered = worker_entered.clone();
+        let release = worker_release.clone();
+        let events = worker_events.clone();
+        async move {
+            if command == 0 {
+                entered.notify_one();
+                release.notified().await;
+            }
+            events.lock().unwrap().push(command);
+        }
+    });
+
+    queue.submit(0).unwrap();
+    entered.notified().await;
+    queue.submit(1).unwrap();
+    queue.submit(2).unwrap();
+    queue.submit(3).unwrap();
+    assert_eq!(
+        queue.submit(4),
+        Err("Input command queue is unavailable or full")
+    );
+
+    queue.invalidate();
+    queue.invalidate();
+    release.notify_one();
+    queue.flush().await.unwrap();
+    assert_eq!(*events.lock().unwrap(), [0]);
+
+    queue.submit(5).unwrap();
+    queue.submit(6).unwrap();
+    queue.submit(7).unwrap();
+    queue.flush().await.unwrap();
+    assert_eq!(*events.lock().unwrap(), [0, 5, 6, 7]);
+}
+
+#[tokio::test]
+async fn repeated_invalidate_and_submit_interleavings_preserve_only_latest_generation() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let worker_entered = entered.clone();
+    let worker_release = release.clone();
+    let worker_events = events.clone();
+    let queue = InputCommandQueue::new(8, move |command: &'static str| {
+        let entered = worker_entered.clone();
+        let release = worker_release.clone();
+        let events = worker_events.clone();
+        async move {
+            if command == "active" {
+                entered.notify_one();
+                release.notified().await;
+            }
+            events.lock().unwrap().push(command);
+        }
+    });
+
+    queue.submit("active").unwrap();
+    entered.notified().await;
+    queue.submit("gen1-a").unwrap();
+    queue.invalidate();
+    queue.submit("gen2-a").unwrap();
+    queue.submit("gen2-b").unwrap();
+    queue.invalidate();
+    queue.submit("gen3-a").unwrap();
+    queue.submit("gen3-b").unwrap();
+
+    release.notify_one();
+    queue.flush().await.unwrap();
+    assert_eq!(*events.lock().unwrap(), ["active", "gen3-a", "gen3-b"]);
+}
+
+#[tokio::test]
+async fn shutdown_is_idempotent_and_reports_stopped_even_when_full() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let resource = Arc::new(());
+    let observer = Arc::downgrade(&resource);
+    let worker_entered = entered.clone();
+    let worker_release = release.clone();
+    let worker_events = events.clone();
+    let queue = InputCommandQueue::new(1, move |command: u64| {
+        let entered = worker_entered.clone();
+        let release = worker_release.clone();
+        let events = worker_events.clone();
+        let _resource = resource.clone();
+        async move {
+            if command == 0 {
+                entered.notify_one();
+                release.notified().await;
+            }
+            events.lock().unwrap().push(command);
+        }
+    });
+
+    queue.submit(0).unwrap();
+    entered.notified().await;
+    queue.submit(1).unwrap();
+    assert_eq!(
+        queue.submit(2),
+        Err("Input command queue is unavailable or full")
+    );
+
+    queue.invalidate();
+    queue.shutdown();
+    queue.shutdown();
+    queue.invalidate();
+    assert_eq!(queue.submit(3), Err("Input command queue is stopped"));
+
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while observer.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stopped queue did not drain and exit");
+    assert_eq!(*events.lock().unwrap(), [0]);
+    assert_eq!(queue.flush().await, Err("Input command queue is closed"));
+    assert_eq!(queue.submit(4), Err("Input command queue is stopped"));
+}
+
+struct QueueRng(u64);
+
+impl QueueRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+#[tokio::test]
+async fn seeded_capacity_invalidation_and_shutdown_interleavings_preserve_invariants() {
+    for seed in 1_u64..=24 {
+        let mut rng = QueueRng(seed);
+        let capacity = ((rng.next_u64() % 4) + 1) as usize;
+        let resource = Arc::new(());
+        let observer = Arc::downgrade(&resource);
+        let executed = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let worker_executed = executed.clone();
+        let queue = InputCommandQueue::new(capacity, move |(id, gen): (u64, u64)| {
+            let executed = worker_executed.clone();
+            let _resource = resource.clone();
+            async move {
+                tokio::task::yield_now().await;
+                executed.lock().unwrap().push((id, gen));
+            }
+        });
+
+        let mut next_id = 1_u64;
+        let mut current_gen = 1_u64;
+        let mut stopped = false;
+        let mut accepted = Vec::<(u64, u64)>::new();
+
+        for step in 0..48 {
+            match rng.next_u64() % 10 {
+                0..=5 => {
+                    let id = next_id;
+                    next_id += 1;
+                    let result = queue.submit((id, current_gen));
+                    if stopped {
+                        assert_eq!(
+                            result,
+                            Err("Input command queue is stopped"),
+                            "seed {seed} step {step}: post-shutdown submit must fail with stopped"
+                        );
+                    } else if result.is_ok() {
+                        accepted.push((id, current_gen));
+                    } else {
+                        assert_eq!(
+                            result,
+                            Err("Input command queue is unavailable or full"),
+                            "seed {seed} step {step}: unexpected error"
+                        );
+                    }
+                }
+                6..=7 => {
+                    queue.invalidate();
+                    current_gen += 1;
+                }
+                8 => {
+                    if !stopped {
+                        queue.flush().await.unwrap();
+                    }
+                }
+                _ => {
+                    if step >= 32 && !stopped {
+                        queue.shutdown();
+                        stopped = true;
+                        current_gen += 1;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        }
+
+        if !stopped {
+            queue.flush().await.unwrap();
+            queue.shutdown();
+        }
+        assert_eq!(
+            queue.submit((u64::MAX, current_gen)),
+            Err("Input command queue is stopped")
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while observer.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker did not exit after shutdown");
+
+        let ran = executed.lock().unwrap().clone();
+        // Every executed command must be strictly increasing in id and non-decreasing in generation,
+        // and must have been accepted before shutdown.
+        let mut prev_id = 0;
+        let mut prev_gen = 0;
+        for &(id, gen) in &ran {
+            assert!(id > prev_id, "seed {seed}: out-of-order or duplicate id");
+            assert!(gen >= prev_gen, "seed {seed}: generation regressed");
+            assert!(
+                accepted.contains(&(id, gen)),
+                "seed {seed}: unaccepted command ran"
+            );
+            prev_id = id;
+            prev_gen = gen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_producers_invalidation_and_shutdown_never_execute_rejected_work() {
+    let executed = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let worker_executed = executed.clone();
+    let queue = Arc::new(InputCommandQueue::new(4, move |id: u64| {
+        let executed = worker_executed.clone();
+        async move {
+            tokio::task::yield_now().await;
+            executed.lock().unwrap().push(id);
+        }
+    }));
+
+    let accepted = Arc::new(Mutex::new(std::collections::HashSet::<u64>::new()));
+    let mut handles = Vec::new();
+    for worker_idx in 0..4_u64 {
+        let queue = queue.clone();
+        let accepted = accepted.clone();
+        handles.push(tokio::spawn(async move {
+            for i in 0..40_u64 {
+                let id = worker_idx * 1000 + i;
+                if queue.submit(id).is_ok() {
+                    accepted.lock().unwrap().insert(id);
+                }
+                if i % 7 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }));
+    }
+
+    let ctrl_queue = queue.clone();
+    let controller = tokio::spawn(async move {
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            ctrl_queue.invalidate();
+        }
+        tokio::task::yield_now().await;
+        ctrl_queue.shutdown();
+    });
+
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    controller.await.unwrap();
+
+    assert_eq!(queue.submit(99_999), Err("Input command queue is stopped"));
+    let ran = executed.lock().unwrap().clone();
+    let accepted = accepted.lock().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for id in ran {
+        assert!(accepted.contains(&id), "rejected command {id} executed");
+        assert!(seen.insert(id), "command {id} executed more than once");
+    }
+}
