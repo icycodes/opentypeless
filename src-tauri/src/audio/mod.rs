@@ -3,14 +3,16 @@ pub(crate) mod better_microphone;
 pub mod capture;
 pub(crate) mod device_notice;
 pub mod devices;
-pub(crate) mod initial_silence;
-pub(crate) mod interrupted_tail;
+pub mod initial_silence;
+pub mod interrupted_tail;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_microphone;
 pub mod output_mute;
 pub mod preview;
 
-pub use capture::{AudioCaptureHandle, AudioConfig, CaptureState};
+pub use capture::{
+    AudioCaptureHandle, AudioConfig, AudioFrameProcessor, CaptureMeter, CaptureState, CaptureStatus,
+};
 pub use devices::{list_input_devices, InputDeviceInfo};
 
 use std::{future::Future, time::Duration};
