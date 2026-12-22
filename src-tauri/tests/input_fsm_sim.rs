@@ -1620,6 +1620,7 @@ impl InputSimHarness {
                 self.supervisor
                     .observe_input_monitoring(self.input_monitoring);
                 self.supervisor.observe_accessibility(self.accessibility);
+                let mut observed_actions = Vec::new();
                 self.supervisor
                     .observe_input_for_generation(scanned_gen, || {
                         let actions = self
@@ -1628,14 +1629,12 @@ impl InputSimHarness {
                         if self.physical_keys.as_ref().is_some_and(Vec::is_empty) {
                             self.resume_release_required = false;
                         }
-                        for a in actions {
-                            if let InputAction::HideGuide { press_id } = a {
-                                self.hidden_guides.insert(press_id);
-                                self.visible_guides.remove(&press_id);
-                            }
-                            step_actions.push(format!("{a:?}"));
-                        }
+                        observed_actions = actions;
                     });
+                for a in &observed_actions {
+                    step_actions.push(format!("{a:?}"));
+                }
+                self.record_actions(&observed_actions)?;
                 if self.config.press_id().is_none() {
                     self.active_press_record = None;
                     self.finished_session_press = None;
@@ -2021,16 +2020,19 @@ async fn run_ops(
     Ok(harness.trace)
 }
 
-/// Two-pass ddmin shrinker:
+/// Two-pass ddmin shrinker over an arbitrary async check predicate:
 /// 1. Chunk deletion (`k = 2, 4, 8, ...`)
 /// 2. 1-op deletion pass to fixpoint
-async fn ddmin_shrink(
-    seed: u64,
+async fn ddmin_shrink_with<F, Fut>(
     original_ops: &[SimOp],
-    options: SimOptions,
-) -> (Vec<SimOp>, String, Vec<SimTraceEntry>) {
+    mut check: F,
+) -> (Vec<SimOp>, String, Vec<SimTraceEntry>)
+where
+    F: FnMut(Vec<SimOp>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<SimTraceEntry>, (String, Vec<SimTraceEntry>)>>,
+{
     let mut best = original_ops.to_vec();
-    let (mut last_err, mut last_trace) = match run_ops(seed, &best, options).await {
+    let (mut last_err, mut last_trace) = match check(best.clone()).await {
         Ok(trace) => return (best, "no failure reproduced".into(), trace),
         Err(failure) => failure,
     };
@@ -2047,7 +2049,7 @@ async fn ddmin_shrink(
             candidate.extend_from_slice(&best[..start]);
             candidate.extend_from_slice(&best[end..]);
             if !candidate.is_empty() {
-                if let Err((err, trace)) = run_ops(seed, &candidate, options).await {
+                if let Err((err, trace)) = check(candidate.clone()).await {
                     best = candidate;
                     last_err = err;
                     last_trace = trace;
@@ -2077,7 +2079,7 @@ async fn ddmin_shrink(
             }
             let mut candidate = best.clone();
             candidate.remove(i);
-            if let Err((err, trace)) = run_ops(seed, &candidate, options).await {
+            if let Err((err, trace)) = check(candidate.clone()).await {
                 best = candidate;
                 last_err = err;
                 last_trace = trace;
@@ -2090,6 +2092,17 @@ async fn ddmin_shrink(
     }
 
     (best, last_err, last_trace)
+}
+
+async fn ddmin_shrink(
+    seed: u64,
+    original_ops: &[SimOp],
+    options: SimOptions,
+) -> (Vec<SimOp>, String, Vec<SimTraceEntry>) {
+    ddmin_shrink_with(original_ops, |ops| async move {
+        run_ops(seed, &ops, options).await
+    })
+    .await
 }
 
 async fn run_seed_and_assert(seed: u64, steps: usize, options: SimOptions) {
@@ -2139,7 +2152,8 @@ async fn baseline_sweep_2000_seeds() {
 
 #[tokio::test(start_paused = true)]
 async fn ddmin_shrinker_reduces_synthetic_bug_sequence() {
-    // Verify the two-pass ddmin shrinker collapses a noisy Bug 3 sequence to <= 3 ops.
+    // Verify the two-pass ddmin shrinker collapses a 7-op sequence with a synthetic
+    // invariant violation (independent of any production bug) down to its 2 minimal ops.
     let noisy_ops = vec![
         SimOp::AdvanceTime { delta_ms: 100 },
         SimOp::QueueCancel {
@@ -2163,16 +2177,40 @@ async fn ddmin_shrinker_reduces_synthetic_bug_sequence() {
         },
         SimOp::AdvanceTime { delta_ms: 500 },
     ];
-    let (shrunk, err, trace) = ddmin_shrink(42, &noisy_ops, SimOptions::unrestricted()).await;
+    let (shrunk, err, trace) = ddmin_shrink_with(&noisy_ops, |ops| async move {
+        let mut trace = run_ops(42, &ops, SimOptions::unrestricted()).await?;
+        let saw_capture = trace
+            .iter()
+            .position(|entry| entry.op.starts_with("AcquireCapture"));
+        let saw_update = saw_capture.and_then(|idx| {
+            trace[idx + 1..]
+                .iter()
+                .position(|entry| entry.op.starts_with("UpdateSettings"))
+                .map(|offset| idx + 1 + offset)
+        });
+        if let Some(fail_idx) = saw_update {
+            trace[fail_idx].ok = false;
+            trace.truncate(fail_idx + 1);
+            return Err((
+                "synthetic invariant violation: UpdateSettings after AcquireCapture".into(),
+                trace,
+            ));
+        }
+        Ok(trace)
+    })
+    .await;
     assert!(
-        err.contains("Bug 3"),
-        "expected Bug 3 error from shrinker, got: {err}"
+        err.contains("synthetic invariant violation"),
+        "expected synthetic invariant violation from shrinker, got: {err}"
     );
-    assert!(
-        shrunk.len() <= 2,
-        "expected ddmin to shrink 7 ops to <= 2 ops, got {}: {shrunk:?}",
+    assert_eq!(
+        shrunk.len(),
+        2,
+        "expected ddmin to shrink 7 ops to 2 minimal ops, got {}: {shrunk:?}",
         shrunk.len()
     );
+    assert!(matches!(shrunk[0], SimOp::AcquireCapture { .. }));
+    assert!(matches!(shrunk[1], SimOp::UpdateSettings { .. }));
     assert!(!trace.is_empty());
     assert!(!trace.last().unwrap().ok);
 }

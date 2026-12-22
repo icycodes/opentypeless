@@ -1738,3 +1738,63 @@ fn suspend_release_observed_before_finish_clears_press_without_premature_retire(
         assert!(runtime.permits_reconfiguration());
     }
 }
+
+#[test]
+fn long_press_due_does_not_emit_orphaned_show_guide_when_finish_retires_press() {
+    for (role, mode) in [
+        (VoiceRole::Ask, InputMode::Auto),
+        (VoiceRole::Dictation, InputMode::Toggle),
+    ] {
+        let mut runtime = InputSession::default();
+        let target = InputBinding {
+            role,
+            binding_id: "Fn+Space".into(),
+            mode,
+            revision: 1,
+        };
+        runtime.commit_bindings(1, vec![target]);
+        runtime.confirm_installation(1);
+
+        let session_id = start_id(&runtime.press_committed("Fn+Space", role, 10));
+        let press_id = runtime.press_id().expect("press should be active");
+
+        // Capture suspend marks the held press monitor_release_required; resuming after
+        // observing physical release leaves the session active until long_press_due cancels it.
+        runtime.suspend();
+        assert!(runtime.observe_physical_keys(Some(Vec::new())).is_empty());
+        assert!(runtime.resume());
+        assert_eq!(runtime.session_id(), Some(session_id));
+        assert_eq!(runtime.press_id(), Some(press_id));
+
+        // long_press_due cancels the session and finish() retires the press because physical
+        // release was already confirmed; it must not emit an orphaned ShowGuide.
+        assert_eq!(
+            runtime.long_press_due(press_id, 3_110),
+            vec![InputAction::Cancel { session_id }]
+        );
+        assert_eq!(runtime.session_id(), None);
+        assert_eq!(runtime.press_id(), None);
+        assert!(runtime.release("Fn+Space", 3_120).is_empty());
+    }
+
+    // When the press remains held (no confirmed physical release), ShowGuide/HideGuide symmetry is preserved.
+    let mut runtime = InputSession::default();
+    runtime.commit_bindings(1, vec![ask_binding(InputMode::Auto)]);
+    runtime.confirm_installation(1);
+    let session_id = start_id(&runtime.press_committed("Fn+Space", VoiceRole::Ask, 10));
+    let press_id = runtime.press_id().expect("press should be active");
+    assert_eq!(
+        runtime.long_press_due(press_id, 610),
+        vec![
+            InputAction::Cancel { session_id },
+            InputAction::ShowGuide { press_id },
+        ]
+    );
+    assert_eq!(runtime.session_id(), None);
+    assert_eq!(runtime.press_id(), Some(press_id));
+    assert_eq!(
+        runtime.release("Fn+Space", 700),
+        vec![InputAction::HideGuide { press_id }]
+    );
+    assert_eq!(runtime.press_id(), None);
+}

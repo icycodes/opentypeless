@@ -543,17 +543,18 @@ impl InputSession {
             return Vec::new();
         }
         let cancelled_session = owns_started_session.then_some(press.session_id).flatten();
-        let press = self.press.as_mut().unwrap();
-        press.guide_visible = true;
-        if cancelled_session.is_some() {
-            press.session_id = None;
-        }
         let mut actions = Vec::new();
         if let Some(session_id) = cancelled_session {
+            if let Some(press) = self.press.as_mut() {
+                press.session_id = None;
+            }
             self.finish(session_id);
             actions.push(InputAction::Cancel { session_id });
         }
-        actions.push(InputAction::ShowGuide { press_id });
+        if let Some(press) = self.press.as_mut().filter(|press| press.id == press_id) {
+            press.guide_visible = true;
+            actions.push(InputAction::ShowGuide { press_id });
+        }
         actions
     }
 
