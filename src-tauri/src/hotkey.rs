@@ -891,8 +891,21 @@ pub(crate) fn publish_saved_input_configuration<R: tauri::Runtime>(
     if session.requires_release_observation() {
         #[cfg(target_os = "macos")]
         {
-            recovery_actions = session
-                .observe_physical_keys(crate::shortcut_release::physical_key_snapshot().ok());
+            let previously_native = app.try_state::<HotkeyRoleCache>().is_some_and(|cache| {
+                !cache
+                    .0
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .native
+                    .is_empty()
+            });
+            let plan_has_native = !hotkey_registration_plan_from_config(&hotkeys)
+                .is_ok_and(|plan| plan.native.is_empty());
+            recovery_actions = session.observe_physical_keys(resolve_resume_physical_keys(
+                crate::shortcut_release::physical_key_snapshot().ok(),
+                previously_native,
+                plan_has_native,
+            ));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -926,6 +939,15 @@ pub(crate) fn suspend_input_session<R: tauri::Runtime>(app: &tauri::AppHandle<R>
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_resume_physical_keys(
+    snapshot: Option<Vec<u16>>,
+    previously_native: bool,
+    plan_has_native: bool,
+) -> Option<Vec<u16>> {
+    snapshot.or_else(|| (!previously_native && !plan_has_native).then_some(Vec::new()))
 }
 
 #[cfg(target_os = "macos")]
@@ -3032,5 +3054,30 @@ mod tests {
         assert_eq!(snapshot.state, HotkeySupervisorState::Installed);
         assert_eq!(snapshot.retry_attempts, 0);
         assert_eq!(snapshot.last_error, None);
+    }
+
+    #[test]
+    fn resolve_resume_physical_keys_unblocks_global_only_resume_without_input_monitoring() {
+        // Real snapshot is always preserved regardless of native status.
+        assert_eq!(
+            resolve_resume_physical_keys(Some(vec![63]), false, false),
+            Some(vec![63])
+        );
+        assert_eq!(
+            resolve_resume_physical_keys(Some(Vec::new()), true, true),
+            Some(Vec::new())
+        );
+
+        // Missing snapshot (no Input Monitoring) still blocks whenever native bindings are involved.
+        assert_eq!(resolve_resume_physical_keys(None, true, false), None);
+        assert_eq!(resolve_resume_physical_keys(None, false, true), None);
+        assert_eq!(resolve_resume_physical_keys(None, true, true), None);
+
+        // Global-only resume without Input Monitoring resolves to confirmed empty release so
+        // InputSession is not silently deadlocked on resume_release_required.
+        assert_eq!(
+            resolve_resume_physical_keys(None, false, false),
+            Some(Vec::new())
+        );
     }
 }

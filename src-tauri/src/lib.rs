@@ -1704,9 +1704,15 @@ fn spawn_hotkey_supervisor(app_handle: tauri::AppHandle) {
             let scanned_generation = supervisor.snapshot().generation;
             #[cfg(target_os = "macos")]
             let release_snapshot = shortcut_release::physical_key_snapshot().ok();
-            #[cfg(not(target_os = "macos"))]
-            let release_snapshot: Option<Vec<u16>> = None;
+            #[cfg(target_os = "macos")]
             let physically_pressed = release_snapshot.as_ref().map(|keys| !keys.is_empty());
+            #[cfg(not(target_os = "macos"))]
+            let physically_pressed =
+                if supervisor.snapshot().state == hotkey::HotkeySupervisorState::WaitingRelease {
+                    shortcut_release::native_key_pressed().ok()
+                } else {
+                    None
+                };
             #[cfg(target_os = "macos")]
             {
                 supervisor.observe_input_monitoring(shortcut_release::input_monitoring_trusted());
@@ -1720,9 +1726,13 @@ fn spawn_hotkey_supervisor(app_handle: tauri::AppHandle) {
             let Ok(_transaction) = transaction.0.try_lock() else {
                 continue;
             };
-            if let Some(lease) = supervisor.permission_recovery_capture().or_else(|| {
-                supervisor.release_recovery_capture_for(scanned_generation, physically_pressed)
-            }) {
+            if let Some(lease) = supervisor
+                .permission_recovery_capture()
+                .or_else(|| {
+                    supervisor.release_recovery_capture_for(scanned_generation, physically_pressed)
+                })
+                .or_else(|| supervisor.failed_recovery_capture())
+            {
                 drop(_transaction);
                 if let Some(window) = app_handle.get_webview_window("main") {
                     let result = commands::misc::resume_hotkey(
@@ -1735,7 +1745,7 @@ fn spawn_hotkey_supervisor(app_handle: tauri::AppHandle) {
                     )
                     .await;
                     if let Err(error) = result {
-                        tracing::warn!("Permission recovery did not complete: {error}");
+                        tracing::warn!("Capture recovery did not complete: {error}");
                     }
                 }
                 continue;

@@ -1674,7 +1674,11 @@ pub async fn resume_hotkey(
     #[cfg(target_os = "macos")]
     crate::hotkey::observe_input_physical_keys(
         &app,
-        crate::shortcut_release::physical_key_snapshot().ok(),
+        crate::hotkey::resolve_resume_physical_keys(
+            crate::shortcut_release::physical_key_snapshot().ok(),
+            previously_native,
+            !plan.native.is_empty(),
+        ),
     );
     let Some(_installation_reservation) = crate::hotkey::reserve_input_installation(&app) else {
         let error = "Input installation is waiting for the active session".to_string();

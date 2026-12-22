@@ -685,8 +685,9 @@ impl InputSimHarness {
 
         // I3: Post-finish held press must suppress replay (Bug 1 check)
         if !self.options.avoid_bug1 {
-            if let Some((ref binding_id, role, _pid)) = self.finished_session_press {
-                if self.config.session_id().is_none()
+            if let Some((ref binding_id, role, pid)) = self.finished_session_press {
+                if self.config.press_id() == Some(pid)
+                    && self.config.session_id().is_none()
                     && self.config.owns_press_binding(binding_id, role)
                     && !self.config.owns_suppressed_release(binding_id, role)
                 {
@@ -1205,7 +1206,12 @@ impl InputSimHarness {
                 if finished {
                     step_actions.push(format!("WorkerFail({sid})"));
                     if let Some(hp) = held_press {
-                        self.finished_session_press = Some(hp);
+                        if self.config.press_id() == Some(hp.2) {
+                            self.finished_session_press = Some(hp);
+                        } else {
+                            self.active_press_record = None;
+                            self.finished_session_press = None;
+                        }
                     }
                 }
             }
@@ -1232,7 +1238,12 @@ impl InputSimHarness {
                 if finished {
                     step_actions.push(format!("WorkerFinishStop({sid})"));
                     if let Some(hp) = held_press {
-                        self.finished_session_press = Some(hp);
+                        if self.config.press_id() == Some(hp.2) {
+                            self.finished_session_press = Some(hp);
+                        } else {
+                            self.active_press_record = None;
+                            self.finished_session_press = None;
+                        }
                     }
                 }
             }
@@ -1643,10 +1654,15 @@ impl InputSimHarness {
                     .observe_release_for_recovery(scanned_gen, physically_pressed);
 
                 // Model lib.rs:1723-1742 capture recovery check
-                if let Some(lease) = self.supervisor.permission_recovery_capture().or_else(|| {
-                    self.supervisor
-                        .release_recovery_capture_for(scanned_gen, physically_pressed)
-                }) {
+                if let Some(lease) = self
+                    .supervisor
+                    .permission_recovery_capture()
+                    .or_else(|| {
+                        self.supervisor
+                            .release_recovery_capture_for(scanned_gen, physically_pressed)
+                    })
+                    .or_else(|| self.supervisor.failed_recovery_capture())
+                {
                     self.recover_capture_lease(lease, *reg_ok, step_actions)?;
                     return Ok(());
                 }
@@ -2321,11 +2337,10 @@ async fn i2_auto_hold_toggle_and_ask_semantics_have_zero_false_positives() {
 }
 
 // ---------------------------------------------------------------------------
-// Documented #[ignore] Repro Tests for Bugs 1–5 (Un-ignore in Wave 2 / #25)
+// Regression Tests for Bugs 1–5 & Unrestricted Combined Sweep
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
-#[ignore = "Bug 1 (input_session.rs:680-687): finish() fails to suppress held Hold/Auto/Ask press, wedging input after suspend+observe+resume"]
 async fn repro_bug1_permanent_input_wedge_on_finish_while_hold_pressed() {
     let ops = vec![
         // Profile 0 binding 2 is Translate (Hold)
@@ -2350,7 +2365,6 @@ async fn repro_bug1_permanent_input_wedge_on_finish_while_hold_pressed() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "Bug 2 (hotkey_controller.rs + lib.rs:1723-1748): permanent recovery deadlock in (HotkeySupervisorState::Failed, LeasePhase::Failed)"]
 async fn repro_bug2_permanent_recovery_deadlock_in_failed_capture_lease() {
     let ops = vec![
         SimOp::AcquireCapture {
@@ -2380,7 +2394,6 @@ async fn repro_bug2_permanent_recovery_deadlock_in_failed_capture_lease() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "Bug 3 (hotkey_controller.rs:514-529): wake_for_settings_change() overwrites Disabled / active Capture to Starting"]
 async fn repro_bug3_wake_for_settings_change_overwrites_disabled_capture() {
     let ops = vec![
         SimOp::AcquireCapture {
@@ -2403,7 +2416,6 @@ async fn repro_bug3_wake_for_settings_change_overwrites_disabled_capture() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "Bug 4 (input_session.rs:188-222): press_combo_committed drops Auto base press before release-barrier check"]
 async fn repro_bug4_press_combo_drops_auto_parent_before_release_barrier() {
     // Directly drive InputConfiguration to set up pending_bindings + unconfirmed physical keys
     // while an Auto parent press ("Fn") is held, then invoke press_combo_committed.
@@ -2454,7 +2466,6 @@ async fn repro_bug4_press_combo_drops_auto_parent_before_release_barrier() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "Bug 5 (input_configuration.rs:63-74,178-185): reserve_installation & needs_installation ignore installation_blocked_bindings"]
 async fn repro_bug5_reserve_and_needs_installation_ignore_blocked_bindings() {
     let mut harness = InputSimHarness::new(1005, SimOptions::unrestricted());
     let reservation = harness
@@ -2477,10 +2488,9 @@ async fn repro_bug5_reserve_and_needs_installation_ignore_blocked_bindings() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "Wave 2 (#25): full unrestricted 2000-seed sweep (enable after Bugs 1-5 are fixed)"]
-async fn unrestricted_sweep_2000_seeds() {
+async fn unrestricted_sweep_5000_seeds() {
     let options = SimOptions::unrestricted();
-    for seed in 1..=2_000u64 {
+    for seed in 1..=5_000u64 {
         run_seed_and_assert(seed, 60, options).await;
     }
 }
