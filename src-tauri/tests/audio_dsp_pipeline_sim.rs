@@ -1542,11 +1542,10 @@ fn seeded_single_replay_from_env() {
 }
 
 // ---------------------------------------------------------------------------
-// Ignored Repro for #29 (B8): Batch odd-length PCM >= 3 bytes
+// Repro for #29 (B8): Batch odd-length PCM >= 3 bytes
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "waiting for #29 (B8): batch encode_pcm_to_ogg_opus currently discards trailing odd byte for len >= 3"]
 fn repro_b8_batch_odd_pcm_ge_3_bytes_rejected() {
     let config = ManagedAudioEncodingConfig::default();
     for odd_len in [3usize, 5, 641] {
