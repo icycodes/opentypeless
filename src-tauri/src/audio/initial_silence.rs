@@ -22,6 +22,9 @@ impl InitialSilence {
             self.heard_audio = true;
             return false;
         }
+        if self.last_sample.is_none() && level.is_none() && elapsed < Duration::from_secs(1) {
+            return false;
+        }
         self.last_sample = Some(elapsed);
         self.should_stop_with_release_query(elapsed, level, released)
     }
@@ -192,5 +195,89 @@ mod tests {
         let mut empty = InitialSilence::default();
         empty.observe_transcript(" \n ");
         assert!(empty.should_stop(Duration::from_secs(6), Some(0.0)));
+    }
+
+    #[test]
+    fn pre_first_callback_none_during_startup_does_not_disarm_initial_silence() {
+        let mut detection = InitialSilence::default();
+        for sample in 1..=4 {
+            assert!(!detection.observe_sample(
+                Duration::from_millis(sample * 50),
+                None,
+                || panic!("pre-callback startup polls must not query keys"),
+            ));
+        }
+        for sample in 5..120 {
+            assert!(!detection.observe_sample(
+                Duration::from_millis(sample * 50),
+                Some(0.0),
+                || panic!("early silent samples must not query keys"),
+            ));
+        }
+        assert!(detection.observe_sample(Duration::from_secs(6), Some(0.0), || Ok(true)));
+    }
+
+    #[test]
+    fn persistent_none_past_startup_grace_disarms_initial_silence() {
+        let mut detection = InitialSilence::default();
+        for sample in 1..=20 {
+            assert!(!detection.observe_sample(
+                Duration::from_millis(sample * 50),
+                None,
+                || panic!("missing readings must not query keys"),
+            ));
+        }
+        for sample in 21..=120 {
+            assert!(!detection.observe_sample(
+                Duration::from_millis(sample * 50),
+                Some(0.0),
+                || panic!("disarmed detection must not query keys"),
+            ));
+        }
+    }
+
+    #[test]
+    fn none_after_first_callback_disarms_initial_silence() {
+        let mut detection = InitialSilence::default();
+        assert!(
+            !detection.observe_sample(Duration::from_millis(50), Some(0.0), || {
+                panic!("early sample must not query keys")
+            })
+        );
+        assert!(
+            !detection.observe_sample(Duration::from_millis(100), None, || {
+                panic!("stale reading must not query keys")
+            })
+        );
+        for sample in 3..=120 {
+            assert!(!detection.observe_sample(
+                Duration::from_millis(sample * 50),
+                Some(0.0),
+                || panic!("disarmed detection must not query keys"),
+            ));
+        }
+    }
+
+    #[test]
+    fn silence_with_micro_glitch_above_threshold_disarms_while_at_threshold_does_not() {
+        let mut glitch = InitialSilence::default();
+        for sample in 1..=120 {
+            let level = if sample == 40 { Some(0.002) } else { Some(0.0) };
+            assert!(
+                !glitch.observe_sample(Duration::from_millis(sample * 50), level, || panic!(
+                    "micro-glitch above threshold must disarm silent stop"
+                ),)
+            );
+        }
+
+        let mut floor_noise = InitialSilence::default();
+        for sample in 1..120 {
+            assert!(!floor_noise.observe_sample(
+                Duration::from_millis(sample * 50),
+                Some(0.001),
+                || panic!("early samples at threshold must not query keys"),
+            ));
+        }
+        assert!(floor_noise.observe_sample(Duration::from_secs(6), Some(0.001), || Ok(true)));
     }
 }

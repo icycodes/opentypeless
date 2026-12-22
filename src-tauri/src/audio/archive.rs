@@ -26,23 +26,42 @@ pub fn should_save_failed_recording(cancelled: bool, expected: u64, current: u64
 #[derive(Default)]
 pub struct ArchiveBuffer {
     pcm: Vec<u8>,
+    pending_byte: Option<u8>,
     overflowed: bool,
 }
 
 impl ArchiveBuffer {
-    pub fn append(&mut self, chunk: &[u8]) {
-        if self.overflowed {
+    pub fn append(&mut self, mut chunk: &[u8]) {
+        if self.overflowed || chunk.is_empty() {
             return;
         }
-        if self.pcm.len() + chunk.len() > MAX_PCM_BYTES {
+        let total = self
+            .pcm
+            .len()
+            .saturating_add(usize::from(self.pending_byte.is_some()))
+            .saturating_add(chunk.len());
+        if total > MAX_PCM_BYTES {
             self.pcm.clear();
+            self.pending_byte = None;
             self.overflowed = true;
             return;
         }
-        self.pcm.extend_from_slice(chunk);
+        if let Some(pending) = self.pending_byte.take() {
+            self.pcm.push(pending);
+            self.pcm.push(chunk[0]);
+            chunk = &chunk[1..];
+        }
+        if !chunk.len().is_multiple_of(2) {
+            let aligned_len = chunk.len() - 1;
+            self.pcm.extend_from_slice(&chunk[..aligned_len]);
+            self.pending_byte = Some(chunk[aligned_len]);
+        } else {
+            self.pcm.extend_from_slice(chunk);
+        }
     }
 
     pub fn take_wav(&mut self) -> Option<Vec<u8>> {
+        self.pending_byte = None;
         if self.overflowed || self.pcm.is_empty() {
             return None;
         }
@@ -199,5 +218,52 @@ mod tests {
         }
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         assert!(!created_directory);
+    }
+
+    #[test]
+    fn odd_byte_appends_carry_across_chunks_and_drop_trailing_unpaired_byte() {
+        let mut carried = ArchiveBuffer::default();
+        carried.append(&[1]);
+        carried.append(&[0, 2, 0]);
+        let wav = carried.take_wav().unwrap();
+        assert_eq!(decode_archive_wav(&wav).unwrap(), &[1, 0, 2, 0]);
+
+        let mut alternating = ArchiveBuffer::default();
+        alternating.append(&[1, 2, 3]);
+        alternating.append(&[4, 5]);
+        alternating.append(&[6, 7, 8]);
+        let wav = alternating.take_wav().unwrap();
+        assert_eq!(decode_archive_wav(&wav).unwrap(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let mut trailing_odd = ArchiveBuffer::default();
+        trailing_odd.append(&[1, 0, 2]);
+        let wav = trailing_odd.take_wav().unwrap();
+        assert_eq!(decode_archive_wav(&wav).unwrap(), &[1, 0]);
+
+        let mut single_byte = ArchiveBuffer::default();
+        single_byte.append(&[0xAB]);
+        assert!(single_byte.take_wav().is_none());
+        single_byte.append(&[3, 0]);
+        let wav = single_byte.take_wav().unwrap();
+        assert_eq!(decode_archive_wav(&wav).unwrap(), &[3, 0]);
+    }
+
+    #[test]
+    fn exact_24_mib_limit_succeeds_and_one_byte_over_overflows_to_none() {
+        let mut exact = ArchiveBuffer::default();
+        exact.append(&vec![0x11; MAX_PCM_BYTES - 1]);
+        exact.append(&[0x22]);
+        let wav = exact.take_wav().unwrap();
+        assert_eq!(wav.len(), MAX_ARCHIVE_BYTES);
+        let decoded = decode_archive_wav(&wav).unwrap();
+        assert_eq!(decoded.len(), MAX_PCM_BYTES);
+        assert_eq!(decoded[MAX_PCM_BYTES - 1], 0x22);
+
+        let mut overflow = ArchiveBuffer::default();
+        overflow.append(&vec![0x11; MAX_PCM_BYTES - 1]);
+        overflow.append(&[0x22, 0x33]);
+        assert!(overflow.take_wav().is_none());
+        overflow.append(&[1, 0]);
+        assert!(overflow.take_wav().is_none());
     }
 }
