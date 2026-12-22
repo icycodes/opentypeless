@@ -647,4 +647,114 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn managed_capability_ttl_and_clock_skew_boundaries_are_exact() {
+        let cloud = config("cloud", RecordingLimitMode::Auto, 600);
+        // server_generated_at is 2025-07-22T08:00:00Z == NOW (1_753_171_200).
+        let at_exact_ttl = managed_state(2, 600, NOW - MANAGED_CAPABILITY_TTL_SECONDS);
+        assert_eq!(
+            resolve_recording_limit(&cloud, Some(&at_exact_ttl), NOW).effective_max_seconds,
+            600
+        );
+
+        let one_sec_past_ttl = managed_state(2, 600, NOW - MANAGED_CAPABILITY_TTL_SECONDS - 1);
+        assert_eq!(
+            resolve_recording_limit(&cloud, Some(&one_sec_past_ttl), NOW).effective_max_seconds,
+            MANAGED_FALLBACK_SECONDS
+        );
+
+        let at_max_future_skew = managed_state(2, 600, NOW + 5 * 60);
+        assert_eq!(
+            resolve_recording_limit(&cloud, Some(&at_max_future_skew), NOW).effective_max_seconds,
+            600
+        );
+
+        let past_future_skew = managed_state(2, 600, NOW + 5 * 60 + 1);
+        assert_eq!(
+            resolve_recording_limit(&cloud, Some(&past_future_skew), NOW).effective_max_seconds,
+            MANAGED_FALLBACK_SECONDS
+        );
+
+        // Fresh received_at cannot rescue a stale server_generated_at.
+        let mut stale_generated = managed_state(2, 600, NOW);
+        stale_generated.server_generated_at = "2025-07-21T07:59:59Z".to_string();
+        assert_eq!(
+            resolve_recording_limit(&cloud, Some(&stale_generated), NOW).effective_max_seconds,
+            MANAGED_FALLBACK_SECONDS
+        );
+    }
+
+    #[test]
+    fn managed_capability_limits_agree_with_managed_audio_and_cloud_caps() {
+        use super::super::managed_audio::{
+            encode_pcm_to_ogg_opus, max_managed_audio_seconds, select_managed_payload,
+            ManagedAudioPayloadKind, DEFAULT_MAX_AUDIO_BYTES, MANAGED_OPUS_BITRATE,
+        };
+
+        assert_eq!(MANAGED_AUDIO_BYTES, DEFAULT_MAX_AUDIO_BYTES);
+
+        // Byte cap below 1 second of bounded Opus (256 + 50 * 128 = 6_656) is rejected.
+        let mut too_small = managed_state(2, 600, NOW);
+        too_small.capability.formats[1].max_audio_bytes = 6_655;
+        assert_eq!(max_managed_audio_seconds(6_655), 0);
+        assert!(compatible_managed_limits(&too_small, NOW).is_none());
+
+        // Exact 1-second Opus cap (6_656 bytes) is accepted and agrees with encoder output.
+        let mut one_sec = managed_state(2, 600, NOW);
+        one_sec.capability.formats[0].max_audio_bytes = 6_656;
+        one_sec.capability.formats[0].preferred_client_switch_bytes = Some(1_000);
+        one_sec.capability.formats[1].max_audio_bytes = 6_656;
+        let one_sec_limits = compatible_managed_limits(&one_sec, NOW).unwrap();
+        assert_eq!(one_sec_limits.hard_max_seconds, 1);
+        assert_eq!(one_sec_limits.max_audio_bytes, 6_656);
+        assert_eq!(one_sec_limits.preferred_wav_max_bytes, 1_000);
+
+        // Custom recording limit mode still cannot exceed hard_max_seconds < 30.
+        let mut cloud_custom = config("cloud", RecordingLimitMode::Custom, 120);
+        cloud_custom.managed_stt_capability_state = Some(one_sec.clone());
+        let resolved_custom = resolve_recording_limit(&cloud_custom, None, NOW);
+        assert_eq!(resolved_custom.effective_max_seconds, 1);
+
+        let encoding_cfg = managed_audio_encoding_config(&cloud_custom, NOW).unwrap();
+        assert_eq!(encoding_cfg.bitrate_bits_per_second, MANAGED_OPUS_BITRATE);
+        assert_eq!(encoding_cfg.max_audio_bytes, one_sec_limits.max_audio_bytes);
+        assert_eq!(
+            encoding_cfg.preferred_wav_max_bytes,
+            one_sec_limits.preferred_wav_max_bytes
+        );
+        assert_eq!(
+            select_managed_payload(1_000, encoding_cfg),
+            ManagedAudioPayloadKind::Wav
+        );
+        assert_eq!(
+            select_managed_payload(1_001, encoding_cfg),
+            ManagedAudioPayloadKind::OggOpus
+        );
+        let encoded_one_sec = encode_pcm_to_ogg_opus(&vec![0u8; 32_000], 31, encoding_cfg).unwrap();
+        assert!(encoded_one_sec.bytes.len() <= encoding_cfg.max_audio_bytes as usize);
+
+        // preferred_wav_max_bytes <= 44 (WAV header size) is rejected; 45 is accepted.
+        let mut header_only_wav = managed_state(2, 600, NOW);
+        header_only_wav.capability.formats[0].preferred_client_switch_bytes = Some(44);
+        assert!(compatible_managed_limits(&header_only_wav, NOW).is_none());
+        header_only_wav.capability.formats[0].preferred_client_switch_bytes = Some(45);
+        assert_eq!(
+            compatible_managed_limits(&header_only_wav, NOW)
+                .unwrap()
+                .preferred_wav_max_bytes,
+            45
+        );
+
+        // Multipart headroom narrows max_audio_bytes, hard_max_seconds, and preferred_wav_max_bytes.
+        let mut multipart_narrowed = managed_state(2, 600, NOW);
+        multipart_narrowed.capability.max_multipart_bytes = 900_000;
+        let narrowed = compatible_managed_limits(&multipart_narrowed, NOW).unwrap();
+        assert_eq!(narrowed.max_audio_bytes, 700_000);
+        assert_eq!(narrowed.preferred_wav_max_bytes, 700_000);
+        assert_eq!(
+            narrowed.hard_max_seconds,
+            max_managed_audio_seconds(700_000)
+        );
+    }
 }

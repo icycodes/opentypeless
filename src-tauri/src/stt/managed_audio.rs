@@ -100,6 +100,12 @@ pub fn encode_pcm_to_ogg_opus(
     stream_serial: u32,
     config: ManagedAudioEncodingConfig,
 ) -> Result<EncodedManagedAudio, ManagedAudioError> {
+    if !pcm.len().is_multiple_of(2) {
+        return Err(ManagedAudioError::new(
+            "managed_audio_invalid_pcm",
+            "managed PCM input length must be a multiple of 2 bytes",
+        ));
+    }
     let mut encoder = OggOpusEncoder::new(stream_serial, config)?;
     encoder.feed_pcm_bytes(pcm)?;
     encoder.finish()
@@ -643,6 +649,26 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(oversized.code, "managed_audio_too_large");
+    }
+
+    #[test]
+    fn batch_encoder_rejects_all_odd_length_pcm_buffers_with_stable_code() {
+        let config = ManagedAudioEncodingConfig::default();
+        for len in [
+            0usize,
+            1,
+            3,
+            5,
+            MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME * 2 - 1,
+            MANAGED_OPUS_INPUT_SAMPLES_PER_FRAME * 2 + 1,
+        ] {
+            let pcm = vec![0x2Au8; len];
+            let err = encode_pcm_to_ogg_opus(&pcm, 9, config).unwrap_err();
+            assert_eq!(
+                err.code, "managed_audio_invalid_pcm",
+                "expected managed_audio_invalid_pcm for len={len}"
+            );
+        }
     }
 
     #[test]

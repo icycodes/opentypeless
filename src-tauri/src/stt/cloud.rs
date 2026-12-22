@@ -185,13 +185,11 @@ fn stream_serial(operation_id: Option<&str>) -> u32 {
 
 fn wav_safe_seconds(config: &SttConfig) -> Option<u32> {
     let managed = config.managed_audio?;
-    let pcm_budget = managed
-        .preferred_wav_max_bytes
-        .saturating_sub(WAV_HEADER_BYTES);
+    let wav_cap = managed.preferred_wav_max_bytes.min(managed.max_audio_bytes);
+    let pcm_budget = wav_cap.saturating_sub(WAV_HEADER_BYTES);
     let bytes_per_second = u64::from(config.sample_rate).checked_mul(2)?;
-    u32::try_from(pcm_budget / bytes_per_second)
-        .ok()
-        .filter(|seconds| *seconds > 0)
+    let seconds = pcm_budget.checked_div(bytes_per_second)?;
+    Some(seconds.min(u64::from(u32::MAX)) as u32)
 }
 
 fn contains_quota_marker(value: &str) -> bool {
@@ -272,29 +270,39 @@ impl CloudSttProvider {
     ) -> Result<CloudAudioPayload, AppError> {
         let managed_audio_worker = self.managed_audio_worker.take();
         let managed_audio_failed = std::mem::replace(&mut self.managed_audio_failed, false);
-        let wav = WhisperCompatProvider::build_wav(&pcm, config.sample_rate);
         let Some(managed_config) = config.managed_audio else {
             return Ok(CloudAudioPayload {
-                bytes: wav,
+                bytes: WhisperCompatProvider::build_wav(&pcm, config.sample_rate),
                 file_name: "audio.wav",
                 mime_type: "audio/wav",
                 kind: PAYLOAD_KIND_WAV,
             });
         };
 
-        match select_managed_payload(wav.len(), managed_config) {
+        let wav_len = pcm.len().saturating_add(WAV_HEADER_BYTES as usize);
+        match select_managed_payload(wav_len, managed_config) {
             ManagedAudioPayloadKind::Wav => {
                 // Preserve the historical short-recording payload byte for byte.
                 // Dropping the sender lets the worker exit without delaying stop().
                 drop(managed_audio_worker);
                 Ok(CloudAudioPayload {
-                    bytes: wav,
+                    bytes: WhisperCompatProvider::build_wav(&pcm, config.sample_rate),
                     file_name: "audio.wav",
                     mime_type: "audio/wav",
                     kind: PAYLOAD_KIND_WAV,
                 })
             }
             ManagedAudioPayloadKind::OggOpus => {
+                if config.sample_rate != 16_000 {
+                    drop(managed_audio_worker);
+                    let safe_wav_max = managed_config
+                        .preferred_wav_max_bytes
+                        .min(managed_config.max_audio_bytes);
+                    return Err(AppError::Config(format!(
+                        "managed_audio_unsupported_sample_rate: managed Opus requires 16 kHz input (got {} Hz) and WAV payload ({wav_len} bytes) exceeds the safe WAV limit ({safe_wav_max} bytes)",
+                        config.sample_rate,
+                    )));
+                }
                 let input_samples = (pcm.len() / 2) as u64;
                 let worker_result = match managed_audio_worker {
                     Some(worker) if !managed_audio_failed => Some(worker.finish().await),
@@ -669,7 +677,7 @@ impl SttProvider for CloudSttProvider {
         let worker_unavailable =
             config.managed_audio.is_some() && self.managed_audio_worker.is_none();
         (self.managed_audio_failed || worker_unavailable)
-            .then(|| wav_safe_seconds(config).unwrap_or(30))
+            .then(|| wav_safe_seconds(config).unwrap_or(0))
     }
 
     fn recording_limit_override_explanation_key(&self) -> Option<&'static str> {
@@ -1899,5 +1907,130 @@ mod tests {
         // Buffer is now empty, so disconnect cleans up without attempting any HTTP upload.
         assert_eq!(provider.disconnect().await.unwrap(), None);
         assert!(provider.stt_config.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_16khz_managed_audio_keeps_wav_within_cap_and_rejects_oversized_without_opus_fallback(
+    ) {
+        let small_managed = super::super::managed_audio::ManagedAudioEncodingConfig {
+            preferred_wav_max_bytes: 1_000,
+            max_audio_bytes: 50_000,
+            bitrate_bits_per_second: super::super::managed_audio::MANAGED_OPUS_BITRATE,
+        };
+        let config = SttConfig {
+            sample_rate: 48_000,
+            managed_audio: Some(small_managed),
+            ..stt_config()
+        };
+        let mut provider = CloudSttProvider::new("https://example.test".to_string());
+        provider.connect(&config).await.unwrap();
+        assert!(provider.managed_audio_failed);
+        assert!(provider.managed_audio_worker.is_none());
+        assert_eq!(provider.recording_limit_override_seconds(), Some(0));
+
+        // Within the safe WAV cap: preserves WAV with the original 48 kHz header.
+        let short_pcm = vec![0u8; 640]; // WAV = 684 <= 1_000
+        let expected_wav = WhisperCompatProvider::build_wav(&short_pcm, 48_000);
+        let payload = provider.build_payload(short_pcm, &config).await.unwrap();
+        assert_eq!(payload.file_name, "audio.wav");
+        assert_eq!(payload.mime_type, "audio/wav");
+        assert_eq!(payload.kind, PAYLOAD_KIND_WAV);
+        assert_eq!(payload.bytes, expected_wav);
+
+        // Above the safe WAV cap: must NOT silently encode 48 kHz PCM as 16 kHz Opus.
+        provider.connect(&config).await.unwrap();
+        let oversized_pcm = vec![0u8; 2_560]; // WAV = 2_604 > 1_000
+        let err = provider
+            .build_payload(oversized_pcm, &config)
+            .await
+            .err()
+            .expect("oversized non-16kHz audio should return a bounded error");
+        assert!(
+            matches!(err, AppError::Config(ref msg) if msg.contains("managed_audio_unsupported_sample_rate")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wav_safe_seconds_and_override_respect_small_caps_without_30s_fallback() {
+        let make_config = |sample_rate, preferred_wav_max_bytes, max_audio_bytes| SttConfig {
+            sample_rate,
+            managed_audio: Some(super::super::managed_audio::ManagedAudioEncodingConfig {
+                preferred_wav_max_bytes,
+                max_audio_bytes,
+                bitrate_bits_per_second: super::super::managed_audio::MANAGED_OPUS_BITRATE,
+            }),
+            ..stt_config()
+        };
+
+        // 16 KB cap (< 32_044 bytes = 1s WAV at 16 kHz) must yield 0s, never 30s.
+        let tiny_cap = make_config(16_000, 16_000, 50_000);
+        assert_eq!(wav_safe_seconds(&tiny_cap), Some(0));
+
+        let mut provider = CloudSttProvider::new("https://example.test".to_string());
+        provider.connect(&tiny_cap).await.unwrap();
+        provider.managed_audio_failed = true;
+        provider.managed_audio_worker.take();
+        assert_eq!(provider.recording_limit_override_seconds(), Some(0));
+        assert_eq!(
+            provider.recording_limit_override_explanation_key(),
+            Some("recordingLimits.reasons.encoderFallback")
+        );
+
+        // Exact 1-second boundary at 16 kHz: 44 header + 32_000 PCM = 32_044 bytes.
+        assert_eq!(
+            wav_safe_seconds(&make_config(16_000, 32_043, 50_000)),
+            Some(0)
+        );
+        assert_eq!(
+            wav_safe_seconds(&make_config(16_000, 32_044, 50_000)),
+            Some(1)
+        );
+
+        // Respects max_audio_bytes when smaller than preferred_wav_max_bytes.
+        assert_eq!(
+            wav_safe_seconds(&make_config(16_000, 100_000, 16_000)),
+            Some(0)
+        );
+
+        // Scales with sample rate (48 kHz = 96_000 B/s).
+        assert_eq!(
+            wav_safe_seconds(&make_config(48_000, 3_500_000, 4_000_000)),
+            Some(36)
+        );
+
+        // Zero sample rate does not divide by zero and does not fall back to 30s.
+        let zero_rate = make_config(0, 3_500_000, 4_000_000);
+        assert_eq!(wav_safe_seconds(&zero_rate), None);
+        provider.connect(&zero_rate).await.unwrap();
+        assert_eq!(provider.recording_limit_override_seconds(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn managed_fallback_rejects_odd_length_pcm_at_opus_threshold() {
+        let small_managed = super::super::managed_audio::ManagedAudioEncodingConfig {
+            preferred_wav_max_bytes: 1_000,
+            max_audio_bytes: 50_000,
+            bitrate_bits_per_second: super::super::managed_audio::MANAGED_OPUS_BITRATE,
+        };
+        let config = SttConfig {
+            managed_audio: Some(small_managed),
+            ..stt_config()
+        };
+        let mut provider = CloudSttProvider::new("https://example.test".to_string());
+        provider.connect(&config).await.unwrap();
+        provider.managed_audio_failed = true;
+        provider.managed_audio_worker.take();
+
+        let odd_pcm = vec![0u8; 1_001]; // WAV = 1_045 > 1_000, odd PCM length
+        let err = provider
+            .build_payload(odd_pcm, &config)
+            .await
+            .err()
+            .expect("odd-length PCM on managed Opus fallback must fail");
+        assert!(
+            matches!(err, AppError::Config(ref msg) if msg.contains("managed_audio_invalid_pcm")),
+            "unexpected error: {err:?}"
+        );
     }
 }
